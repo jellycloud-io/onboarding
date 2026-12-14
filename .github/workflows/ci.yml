@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Syntax check
+        run: |
+          set -e
+          for f in $(git ls-files '*.sh'); do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          git ls-files '*.sh' | xargs shellcheck --severity=warning
+
+      - name: Executable bit
+        run: |
+          set -e
+          for f in $(git ls-files '*.sh'); do
+            test -x "$f" || { echo "$f is not executable"; exit 1; }
+          done

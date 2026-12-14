@@ -1,0 +1,17 @@
+# IDE folders
+.idea/
+.vscode/
+
+# Private keys written by the onboarding scripts
+*.pem
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Credentials: never commit
+*.json
+!.github/**/*.json
+*.key
+*.p12
+.env
