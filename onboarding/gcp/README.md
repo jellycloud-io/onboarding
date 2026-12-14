@@ -9,7 +9,7 @@ to your browser and no copy is left on disk. It also runs in a local terminal wi
 `jellycloud-manager-<PROJECT_ID>.json` in the directory you ran it from:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/onboarding/gcp/onboard.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/gcp/onboard.sh)
 ```
 
 When it finishes, upload the JSON key in the Console under **Providers > Google Cloud**. If you ran the

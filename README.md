@@ -25,7 +25,7 @@ In the [JellyCloud Console](https://console.jellycloud.io), click **Add > Add Cl
 Helm command. Then run the installer against your cluster. It asks for the command, and the input is hidden:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/cluster/install.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/cluster/install.sh)
 ```
 
 The installer detects whether the cluster is AKS, EKS or GKE. It checks that the cluster is
@@ -39,16 +39,16 @@ Run the script for your cloud in its cloud shell, then enter the values it print
 
 ```bash
 # AWS (CloudShell)
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/onboarding/aws/onboard.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/aws/onboard.sh)
 
 # Azure (Cloud Shell, Bash)
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/onboarding/azure/onboard.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/azure/onboard.sh)
 
 # Google Cloud (Cloud Shell)
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/onboarding/gcp/onboard.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/gcp/onboard.sh)
 
 # Oracle Cloud (Cloud Shell, as a tenancy administrator)
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/onboarding/oracle/onboard.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/oracle/onboard.sh)
 ```
 
 Other providers (Civo, Crusoe, DigitalOcean, Hetzner, Lambda Labs, Nebius) are connected
@@ -59,7 +59,7 @@ with an API key or token in the Console. See [Cloud Providers](https://docs.jell
 - **Review before you run.** Every script is a single, self-contained file. Read it, or download it
   first and run it locally:
   ```bash
-  curl -fsSLO https://raw.githubusercontent.com/jellycloud-io/onboarding/main/cluster/install.sh
+  curl -fsSLO https://github.com/jellycloud-io/onboarding/raw/main/cluster/install.sh
   less install.sh
   bash install.sh --help
   ```

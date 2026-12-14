@@ -16,7 +16,7 @@ Include the affected script, the steps to reproduce and the impact. We aim to ac
 Pin the scripts to a release tag rather than `main`, and review a script before running it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/<tag>/cluster/install.sh -o install.sh
+curl -fsSL https://github.com/jellycloud-io/onboarding/raw/<tag>/cluster/install.sh -o install.sh
 less install.sh
 bash install.sh
 ```
