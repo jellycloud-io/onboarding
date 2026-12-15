@@ -1120,10 +1120,16 @@ setup_gke_gar() {
   if gcloud iam service-accounts describe "$email" --project "$sa_project" >/dev/null 2>&1; then
     ok "Service account exists: $email"
   else
-    [[ $sa_project == "$GCP_PROJECT" ]] || die "Service account $email not found"
+    [[ $sa_project == "$GCP_PROJECT" ]] || die "Service account $email not found in project $sa_project.
+    The installer creates service accounts only in the cluster project ($GCP_PROJECT).
+    Create it in $sa_project first, or check the email passed to --gar-service-account."
     run gcloud iam service-accounts create "${email%%@*}" --project "$GCP_PROJECT" \
       --display-name "JellyCloud image pulls" --description "Managed by JellyCloud" >/dev/null \
-      || die "Could not create service account $email"
+      || die "Could not create service account $email (see the gcloud error above).
+    Creating it needs roles/iam.serviceAccountAdmin on $GCP_PROJECT, and your organization may block
+    service account creation (iam.disableServiceAccountCreation). In that case, have your platform team
+    create a service account, then rerun with:  --gar-service-account <email>
+    The installer only grants it roles/artifactregistry.reader and binds it to $JELLY_NS/$NODE_KSA. No key is created."
     done_step "Service account created: $email"
   fi
 

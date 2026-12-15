@@ -158,6 +158,15 @@ GKE with Artifact Registry in another project:
 ./install.sh --gar-service-account jellycloud-gar-reader --gar-project my-registry-project
 ```
 
+GKE with Artifact Registry, when your organization blocks service account creation
+(`iam.disableServiceAccountCreation`): have your platform team create a service account, then pass its
+email. The installer uses the existing account. It grants it `roles/artifactregistry.reader` and binds it
+to `jelly/jelly-node` through Workload Identity. No service account or key is created:
+
+```bash
+./install.sh --gar-service-account image-pulls@my-project.iam.gserviceaccount.com
+```
+
 AKS with one managed identity for the whole cluster, and a dedicated one for the `data` namespace:
 
 ```bash
@@ -213,7 +222,9 @@ Disconnect the cluster:
   - The cluster needs an IAM OIDC provider. If it is missing, create it with
     `eksctl utils associate-iam-oidc-provider --cluster <name> --approve`.
 - **GKE Artifact Registry setup:** `roles/iam.serviceAccountAdmin` and `roles/resourcemanager.projectIamAdmin`
-  (or Owner) on the project. Workload Identity must be enabled on the cluster.
+  (or Owner) on the project. Workload Identity must be enabled on the cluster. With an existing service
+  account passed in `--gar-service-account`, `roles/iam.serviceAccountAdmin` on that account and
+  `roles/resourcemanager.projectIamAdmin` on the registry project are enough.
 
 ## Uninstall
 
