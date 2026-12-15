@@ -7,7 +7,7 @@ subscription.
 Run it in [Azure Cloud Shell](https://shell.azure.com) (Bash) or on any machine with the Azure CLI:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/jellycloud-io/onboarding/main/onboarding/azure/onboard.sh)
+bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/azure/onboard.sh)
 ```
 
 When it finishes, enter the printed **Tenant ID** and **Subscription ID** in the Console under
