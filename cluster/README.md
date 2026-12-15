@@ -4,7 +4,7 @@
 applies the setup specific to AKS, EKS or GKE.
 
 ```bash
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/cluster/install.sh)
+bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh)
 ```
 
 ## What it does

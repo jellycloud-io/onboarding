@@ -8,7 +8,7 @@ Run it in [OCI Cloud Shell](https://cloud.oracle.com) (**Developer tools > Cloud
 administrator:
 
 ```bash
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/oracle/onboard.sh)
+bash <(curl -fsSL https://get.jellycloud.io/onboarding/oracle/onboard.sh)
 ```
 
 When it finishes, download the private key from Cloud Shell. In the Console under

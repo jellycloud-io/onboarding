@@ -6,7 +6,7 @@ through STS, protected by an **External ID**. JellyCloud never stores long-lived
 Run it in [AWS CloudShell](https://console.aws.amazon.com/cloudshell) or on any machine with the AWS CLI:
 
 ```bash
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/aws/onboard.sh)
+bash <(curl -fsSL https://get.jellycloud.io/onboarding/aws/onboard.sh)
 ```
 
 When it finishes, enter the printed **Role ARN** and **External ID** in the Console under

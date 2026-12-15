@@ -25,7 +25,7 @@ In the [JellyCloud Console](https://console.jellycloud.io), click **Add > Add Cl
 Helm command. Then run the installer against your cluster. It asks for the command, and the input is hidden:
 
 ```bash
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/cluster/install.sh)
+bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh)
 ```
 
 The installer detects whether the cluster is AKS, EKS or GKE. It checks that the cluster is
@@ -39,16 +39,16 @@ Run the script for your cloud in its cloud shell, then enter the values it print
 
 ```bash
 # AWS (CloudShell)
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/aws/onboard.sh)
+bash <(curl -fsSL https://get.jellycloud.io/onboarding/aws/onboard.sh)
 
 # Azure (Cloud Shell, Bash)
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/azure/onboard.sh)
+bash <(curl -fsSL https://get.jellycloud.io/onboarding/azure/onboard.sh)
 
 # Google Cloud (Cloud Shell)
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/gcp/onboard.sh)
+bash <(curl -fsSL https://get.jellycloud.io/onboarding/gcp/onboard.sh)
 
 # Oracle Cloud (Cloud Shell, as a tenancy administrator)
-bash <(curl -fsSL https://github.com/jellycloud-io/onboarding/raw/main/onboarding/oracle/onboard.sh)
+bash <(curl -fsSL https://get.jellycloud.io/onboarding/oracle/onboard.sh)
 ```
 
 Other providers (Civo, Crusoe, DigitalOcean, Hetzner, Lambda Labs, Nebius) are connected
@@ -59,12 +59,16 @@ with an API key or token in the Console. See [Cloud Providers](https://docs.jell
 - **Review before you run.** Every script is a single, self-contained file. Read it, or download it
   first and run it locally:
   ```bash
-  curl -fsSLO https://github.com/jellycloud-io/onboarding/raw/main/cluster/install.sh
+  curl -fsSLO https://get.jellycloud.io/cluster/install.sh
   less install.sh
   bash install.sh --help
   ```
-- **Pin a version.** Replace `main` in the URLs with a release tag (for example `v1.0.0`), so the
-  script cannot change between your review and your run.
+- **Pin a version.** `get.jellycloud.io` always serves the latest version from the `main` branch. To make
+  sure the script cannot change between your review and your run, download it from GitHub by release
+  tag instead (for example `1.0.0`):
+  ```bash
+  curl -fsSLO https://github.com/jellycloud-io/onboarding/raw/1.0.0/cluster/install.sh
+  ```
 - **Prefer `bash <(curl ...)` over `curl ... | bash`.** The scripts ask questions, and with a pipe the
   script itself occupies standard input. Started with `sh`, a script restarts itself under bash.
 - **Keep secrets out of your history.** The Helm command from the Console contains your tenant API key.
