@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
 # JellyCloud GCP onboarding
 #
-# Creates a service account for JellyCloud in a GCP project, grants it the
-# required roles and hands its JSON key to the browser. Designed for Google
-# Cloud Shell (`cloudshell download`), but also runs locally on bash 3.2+
+# Default: grants the JellyCloud service account, which lives in JellyCloud's
+# own GCP organization, the required roles on a GCP project. Nothing is
+# created in the customer organization: no service accounts, no keys, no org
+# policy changes.
+#
+# --offboard removes those roles.
+#
+# --legacy-key keeps the previous method for customers that have not moved
+# yet: it creates a service account in the project, grants it the roles and
+# hands its JSON key to the browser.
+#
+# Designed for Google Cloud Shell, but also runs locally on bash 3.2+
 # (macOS default): avoid bash 4 features such as mapfile and ${var,,}.
 
 # Re-run under bash when started as `sh script.sh`: dash, or bash in POSIX
@@ -21,6 +30,11 @@ esac
 set -euo pipefail
 umask 077
 
+# JellyCloud's own service account. Not a secret. Override for testing only.
+JELLY_SA="${JELLY_SA:-jellycloud@jellycloud-identity.iam.gserviceaccount.com}"
+readonly DRS_DOCS="https://cloud.google.com/organization-policy/restrict-domains"
+
+# Legacy mode (--legacy-key) only: service account created in the project.
 readonly SA_NAME="jellycloud-manager"
 readonly SA_DISPLAY="JellyCloud Manager"
 
@@ -37,7 +51,7 @@ APIS=(
   storage.googleapis.com
 )
 
-# Needed before the org-policy pre-flight check can read anything.
+# Legacy mode only. Needed before the org-policy pre-flight check can read anything.
 PREFLIGHT_APIS=(
   orgpolicy.googleapis.com
   cloudresourcemanager.googleapis.com
@@ -49,6 +63,34 @@ LEGACY_CONSTRAINT="constraints/iam.disableServiceAccountKeyCreation"
 log()  { echo -e "\n\033[1;34m==>\033[0m $*"; }
 warn() { echo -e "\033[1;33m[warn]\033[0m $*" >&2; }
 die()  { echo -e "\033[1;31m[err ]\033[0m $*" >&2; exit 1; }
+
+confirm() {
+  local ans
+  read -r -p "$1 [y/N] " ans < /dev/tty
+  [[ "${ans}" == [yY] ]] || die "Aborted"
+}
+
+usage() {
+  cat <<EOF
+Usage: onboard.sh [-p PROJECT_ID]
+       onboard.sh --offboard [-p PROJECT_ID]
+       onboard.sh --legacy-key [-p PROJECT_ID]
+
+Connects a GCP project to JellyCloud: grants roles on the project to the
+JellyCloud service account. No service accounts or keys are created in your
+project.
+
+  -p PROJECT_ID  target project (default: choose interactively)
+  -a SA_EMAIL    JellyCloud service account, testing only (or env JELLY_SA)
+                 default: ${JELLY_SA}
+  --offboard     remove the roles of the JellyCloud service account
+  --legacy-key   previous method: create a service account and a JSON key in the
+                 project. Only for setups that still upload a key to JellyCloud.
+  -h, --help     show this help
+EOF
+}
+
+need_arg() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "Option $1 requires a value"; }
 
 die_needs_policy_admin() {
   cat >&2 <<EOF
@@ -100,6 +142,246 @@ legacy_enforced() {
   grep -qE 'enforced: *(true|True)' <<<"${out}"
 }
 
+# api METHOD URL [JSON_BODY]
+# Calls a Google API as the active gcloud account and prints the response.
+# The token reaches curl on stdin, never on its command line (visible in ps).
+api() {
+  local method="$1" url="$2" body="${3:-}" token
+  local args=(-sS -X "${method}" -H @- -H "Content-Type: application/json")
+  command -v curl >/dev/null || { warn "curl not available"; return 1; }
+  token="$(gcloud auth print-access-token 2>/dev/null)" \
+    || { warn "Could not obtain an access token"; return 1; }
+  [[ -n "${body}" ]] && args+=(-d "${body}")
+  curl "${args[@]}" "${url}" 2>&1 <<<"Authorization: Bearer ${token}"
+}
+
+# Builds {"permissions":["a","b"]} from the arguments.
+perms_json() {
+  local out="" p
+  for p in "$@"; do out+="\"${p}\","; done
+  printf '{"permissions":[%s]}' "${out%,}"
+}
+
+test_perms() {
+  local resp
+  resp="$(api POST \
+    "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions" \
+    "$(perms_json "$@")")" \
+    || { warn "Permission check request failed, skipping it"; return 1; }
+
+  if grep -q '"error"' <<<"${resp}"; then
+    warn "Permission check rejected: $(tr -d '\n' <<<"${resp}" | cut -c1-200)"
+    return 1
+  fi
+  printf '%s' "${resp}"
+}
+
+# check_perms HINT PERMISSION...
+# Dies with HINT if the active account lacks any of the permissions on the
+# project. If the check itself cannot run, warns and continues.
+check_perms() {
+  local hint="$1"; shift
+  local granted perm missing=()
+  if ! granted="$(test_perms "$@")"; then
+    warn "Continuing without a permission check - a later step may fail"
+    return 0
+  fi
+  for perm in "$@"; do
+    grep -q "\"${perm}\"" <<<"${granted}" || missing+=("${perm}")
+  done
+  if ((${#missing[@]} > 0)); then
+    {
+      echo
+      echo "The account ${ACTIVE_ACCOUNT} is missing these permissions on ${PROJECT_ID}:"
+      echo
+      printf '  - %s\n' "${missing[@]}"
+      echo
+      echo "${hint}"
+    } >&2
+    die "Insufficient permissions on project ${PROJECT_ID}"
+  fi
+  log "Permissions: OK"
+}
+
+# Checked before enabling Compute Engine: an unbilled project fails fast here
+# with a clear message instead of an obscure "services enable" error later.
+check_billing() {
+  local state
+  log "Enabling Cloud Billing API (needed to read billing status)"
+  gcloud services enable cloudbilling.googleapis.com --project="${PROJECT_ID}" \
+    || warn "Could not enable cloudbilling.googleapis.com - billing status may be unreadable"
+
+  capture state gcloud billing projects describe "${PROJECT_ID}" \
+    --format='value(billingEnabled)' || state="UNKNOWN"
+
+  case "${state}" in
+    True|true)
+      log "Billing: enabled"
+      ;;
+    False|false)
+      cat >&2 <<EOF
+
+This project has no billing account linked, so the Compute Engine API cannot
+be enabled. Link a billing account first, then re-run this script:
+
+  gcloud billing accounts list
+  gcloud billing projects link ${PROJECT_ID} --billing-account=<ACCOUNT_ID>
+
+Or in the console: Billing > Link a billing account. Linking requires the
+roles/billing.user role on the billing account itself.
+EOF
+      die "Billing is not enabled for project ${PROJECT_ID}"
+      ;;
+    *)
+      warn "Could not verify billing status (see error above)"
+      warn "If no billing account is linked, enabling compute.googleapis.com will fail"
+      ;;
+  esac
+}
+
+die_domain_restricted() {
+  cat >&2 <<EOF
+
+Your organization policy does not allow granting roles to principals outside
+your organization (domain restricted sharing: iam.allowedPolicyMemberDomains
+or iam.managed.allowedPolicyMembers).
+
+Ask an organization policy administrator to allow this principal on project
+${PROJECT_ID}, or on its folder or organization:
+
+  serviceAccount:${JELLY_SA}
+
+iam.managed.allowedPolicyMembers can allow this single principal without
+trusting the whole JellyCloud organization. See ${DRS_DOCS}
+Then re-run this script.
+EOF
+  die "Domain restricted sharing blocks ${JELLY_SA} on ${PROJECT_ID}"
+}
+
+grant_role() {
+  local role="$1" err
+  err="$(mktemp)"
+  if gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+      --member="serviceAccount:${JELLY_SA}" \
+      --role="${role}" \
+      --condition=None \
+      --quiet >/dev/null 2>"${err}"; then
+    rm -f "${err}"
+    return 0
+  fi
+  if grep -qiE 'permitted customer|allowedPolicyMember' "${err}"; then
+    rm -f "${err}"
+    die_domain_restricted
+  fi
+  sed 's/^/      /' "${err}" >&2
+  rm -f "${err}"
+  die "Could not grant ${role}. The account needs roles/owner or roles/resourcemanager.projectIamAdmin on ${PROJECT_ID} (roles/editor is not enough)."
+}
+
+show_jelly_roles() {
+  gcloud projects get-iam-policy "${PROJECT_ID}" \
+    --flatten="bindings[].members" \
+    --filter="bindings.members:serviceAccount:${JELLY_SA}" \
+    --format="value(bindings.role)"
+}
+
+# ========================= default: onboard =============================
+onboard() {
+  echo "  JellyCloud SA  : ${JELLY_SA}"
+  echo "  Roles          :"
+  printf '    %s\n' "${ROLES[@]}"
+  confirm "Grant these roles to JellyCloud on ${PROJECT_ID}?"
+
+  check_perms "Ask a project owner for roles/owner, or for roles/editor together with
+roles/resourcemanager.projectIamAdmin, then re-run this script." \
+    serviceusage.services.enable \
+    resourcemanager.projects.setIamPolicy
+  check_billing
+
+  log "Enabling APIs: ${APIS[*]}"
+  gcloud services enable "${APIS[@]}" --project="${PROJECT_ID}"
+
+  local role
+  for role in "${ROLES[@]}"; do
+    log "Granting ${role} to ${JELLY_SA}"
+    grant_role "${role}"
+  done
+
+  log "Verifying granted roles"
+  show_jelly_roles | sed 's/^/  /'
+
+  cat <<EOF
+
+============================================================
+ Done
+------------------------------------------------------------
+ Project ID     : ${PROJECT_ID}
+ Project number : ${PROJECT_NUMBER}
+ JellyCloud SA  : ${JELLY_SA}
+------------------------------------------------------------
+ Enter the Project ID in the JellyCloud Console under
+ Providers > Google Cloud.
+============================================================
+EOF
+}
+
+# ============================ --offboard ================================
+offboard() {
+  confirm "Remove all roles of ${JELLY_SA} from ${PROJECT_ID}?"
+
+  check_perms "Ask a project owner for roles/owner, then re-run this script." \
+    resourcemanager.projects.setIamPolicy
+
+  local roles role
+  capture roles show_jelly_roles || die "Could not read the IAM policy of ${PROJECT_ID}"
+  if [[ -z "${roles}" ]]; then
+    log "No roles granted to ${JELLY_SA}"
+  else
+    while IFS= read -r role; do
+      [[ -n "${role}" ]] || continue
+      log "Removing ${role}"
+      gcloud projects remove-iam-policy-binding "${PROJECT_ID}" \
+        --member="serviceAccount:${JELLY_SA}" \
+        --role="${role}" \
+        --all \
+        --quiet >/dev/null \
+        || die "Could not remove ${role} from ${JELLY_SA}"
+    done <<<"${roles}"
+  fi
+
+  cat <<EOF
+
+============================================================
+ Done: JellyCloud has no access to ${PROJECT_ID}.
+ The APIs stay enabled, because your own workloads may use them.
+============================================================
+EOF
+}
+
+# ============================== arguments ===============================
+MODE="onboard"     # onboard | offboard | legacy-key
+PROJECT_ID=""
+
+set_mode() {
+  [[ "${MODE}" == "onboard" || "${MODE}" == "$1" ]] \
+    || die "--offboard and --legacy-key cannot be combined"
+  MODE="$1"
+}
+
+while (($# > 0)); do
+  case "$1" in
+    -p) need_arg "$@"; PROJECT_ID="$2"; shift 2 ;;
+    -a) need_arg "$@"; JELLY_SA="$2"; shift 2 ;;
+    --offboard) set_mode offboard; shift ;;
+    --legacy-key) set_mode legacy-key; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "Unknown argument: $1" ;;
+  esac
+done
+
+[[ "${JELLY_SA}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$ ]] \
+  || die "Invalid JellyCloud service account '${JELLY_SA}'"
+
 # ====================== 0. select the target project ====================
 command -v gcloud >/dev/null || die "gcloud not found"
 
@@ -111,55 +393,57 @@ ACTIVE_ACCOUNT="$(gcloud config get-value account 2>/dev/null || echo '?')"
 DEFAULT_PROJECT="${DEVSHELL_PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
 [[ "${DEFAULT_PROJECT}" == "(unset)" ]] && DEFAULT_PROJECT=""
 
-log "Projects available to ${ACTIVE_ACCOUNT}"
-# while-read instead of mapfile: mapfile is bash 4+, macOS ships bash 3.2.
 PROJECT_ROWS=()
-while IFS= read -r row; do
-  [[ -n "${row}" ]] || continue
-  PROJECT_ROWS+=("${row}")
-done < <(gcloud projects list \
-  --filter='lifecycleState:ACTIVE' \
-  --format='value[separator="|"](projectId,name,projectNumber)' \
-  --sort-by=projectId 2>/dev/null || true)
+if [[ -z "${PROJECT_ID}" ]]; then
+  log "Projects available to ${ACTIVE_ACCOUNT}"
+  # while-read instead of mapfile: mapfile is bash 4+, macOS ships bash 3.2.
+  while IFS= read -r row; do
+    [[ -n "${row}" ]] || continue
+    PROJECT_ROWS+=("${row}")
+  done < <(gcloud projects list \
+    --filter='lifecycleState:ACTIVE' \
+    --format='value[separator="|"](projectId,name,projectNumber)' \
+    --sort-by=projectId 2>/dev/null || true)
 
-if ((${#PROJECT_ROWS[@]} == 0)); then
-  warn "Could not list projects (no resourcemanager.projects.list permission, or none available)"
-  [[ -n "${DEFAULT_PROJECT}" ]] || \
-    die "No project to work with. Run: gcloud config set project <PROJECT_ID>"
-  PROJECT_ID="${DEFAULT_PROJECT}"
-  log "Falling back to the session project: ${PROJECT_ID}"
-else
-  printf '\n    %-4s %-32s %-30s %s\n' "#" "PROJECT ID" "NAME" "NUMBER"
-  idx=0
-  for row in "${PROJECT_ROWS[@]}"; do
-    idx=$((idx + 1))
-    row_id="${row%%|*}"
-    row_name="$(cut -d'|' -f2 <<<"${row}")"
-    row_num="${row##*|}"
-    mark="  "
-    [[ "${row_id}" == "${DEFAULT_PROJECT}" ]] && mark=" *"
-    printf '%s  %-4s %-32s %-30s %s\n' "${mark}" "${idx}" "${row_id}" "${row_name}" "${row_num}"
-  done
-  echo
-  echo "  * = project selected in this Cloud Shell session"
+  if ((${#PROJECT_ROWS[@]} == 0)); then
+    warn "Could not list projects (no resourcemanager.projects.list permission, or none available)"
+    [[ -n "${DEFAULT_PROJECT}" ]] || \
+      die "No project to work with. Run: gcloud config set project <PROJECT_ID>"
+    PROJECT_ID="${DEFAULT_PROJECT}"
+    log "Falling back to the session project: ${PROJECT_ID}"
+  else
+    printf '\n    %-4s %-32s %-30s %s\n' "#" "PROJECT ID" "NAME" "NUMBER"
+    idx=0
+    for row in "${PROJECT_ROWS[@]}"; do
+      idx=$((idx + 1))
+      row_id="${row%%|*}"
+      row_name="$(cut -d'|' -f2 <<<"${row}")"
+      row_num="${row##*|}"
+      mark="  "
+      [[ "${row_id}" == "${DEFAULT_PROJECT}" ]] && mark=" *"
+      printf '%s  %-4s %-32s %-30s %s\n' "${mark}" "${idx}" "${row_id}" "${row_name}" "${row_num}"
+    done
+    echo
+    echo "  * = project selected in this Cloud Shell session"
 
-  while :; do
-    hint="1-${idx}"
-    [[ -n "${DEFAULT_PROJECT}" ]] && hint="${hint}, Enter = ${DEFAULT_PROJECT}"
-    read -r -p "Select project [${hint}, m = type an ID]: " choice < /dev/tty
+    while :; do
+      hint="1-${idx}"
+      [[ -n "${DEFAULT_PROJECT}" ]] && hint="${hint}, Enter = ${DEFAULT_PROJECT}"
+      read -r -p "Select project [${hint}, m = type an ID]: " choice < /dev/tty
 
-    if [[ -z "${choice}" && -n "${DEFAULT_PROJECT}" ]]; then
-      PROJECT_ID="${DEFAULT_PROJECT}"
-      break
-    elif [[ "${choice}" == [mM] ]]; then
-      read -r -p "Project ID: " PROJECT_ID < /dev/tty
-      [[ -n "${PROJECT_ID}" ]] && break
-    elif [[ "${choice}" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= idx)); then
-      PROJECT_ID="${PROJECT_ROWS[choice - 1]%%|*}"
-      break
-    fi
-    warn "Invalid selection"
-  done
+      if [[ -z "${choice}" && -n "${DEFAULT_PROJECT}" ]]; then
+        PROJECT_ID="${DEFAULT_PROJECT}"
+        break
+      elif [[ "${choice}" == [mM] ]]; then
+        read -r -p "Project ID: " PROJECT_ID < /dev/tty
+        [[ -n "${PROJECT_ID}" ]] && break
+      elif [[ "${choice}" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= idx)); then
+        PROJECT_ID="${PROJECT_ROWS[choice - 1]%%|*}"
+        break
+      fi
+      warn "Invalid selection"
+    done
+  fi
 fi
 
 capture PROJECT_INFO gcloud projects describe "${PROJECT_ID}" \
@@ -176,8 +460,17 @@ echo "  Name           : ${PROJECT_NAME}"
 echo "  Project ID     : ${PROJECT_ID}"
 echo "  Project number : ${PROJECT_NUMBER}"
 echo "  Account        : ${ACTIVE_ACCOUNT}"
-read -r -p "Onboard this project? [y/N] " ans < /dev/tty
-[[ "${ans}" == [yY] ]] || die "Aborted"
+
+case "${MODE}" in
+  onboard)  onboard;  exit 0 ;;
+  offboard) offboard; exit 0 ;;
+esac
+
+# ===================== legacy mode (--legacy-key) =======================
+# Everything below runs only with --legacy-key.
+warn "--legacy-key creates a service account and a long-lived JSON key in your project.
+       Use it only if JellyCloud asked you to. The default method needs neither."
+confirm "Onboard this project with a service account key?"
 
 # ================= temporary location for the key file =================
 KEY_DIR="$(mktemp -d "${HOME}/.jc-key.XXXXXX")"
@@ -193,64 +486,14 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ==================== permissions pre-flight check =====================
-REQUIRED_PERMS=(
-  serviceusage.services.enable
-  iam.serviceAccounts.create
-  iam.serviceAccountKeys.create
-  resourcemanager.projects.setIamPolicy
-)
-
-# Builds {"permissions":["a","b"]} from the arguments.
-perms_json() {
-  local out="" p
-  for p in "$@"; do out+="\"${p}\","; done
-  printf '{"permissions":[%s]}' "${out%,}"
-}
-
-test_perms() {
-  local token resp
-  command -v curl >/dev/null || { warn "curl not available, skipping permission check"; return 1; }
-  token="$(gcloud auth print-access-token 2>/dev/null)" \
-    || { warn "Could not obtain an access token, skipping permission check"; return 1; }
-
-  resp="$(curl -sS -X POST \
-    -H "Authorization: Bearer ${token}" \
-    -H "Content-Type: application/json" \
-    -d "$(perms_json "$@")" \
-    "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions" 2>&1)" \
-    || { warn "Permission check request failed"; return 1; }
-
-  if grep -q '"error"' <<<"${resp}"; then
-    warn "Permission check rejected: $(tr -d '\n' <<<"${resp}" | cut -c1-200)"
-    return 1
-  fi
-  printf '%s' "${resp}"
-}
-
-if GRANTED_PERMS="$(test_perms "${REQUIRED_PERMS[@]}")"; then
-  MISSING_PERMS=()
-  for perm in "${REQUIRED_PERMS[@]}"; do
-    grep -q "\"${perm}\"" <<<"${GRANTED_PERMS}" || MISSING_PERMS+=("${perm}")
-  done
-
-  if ((${#MISSING_PERMS[@]} > 0)); then
-    cat >&2 <<EOF
-
-The account ${ACTIVE_ACCOUNT} is missing these permissions on ${PROJECT_ID}:
-
-$(printf '  - %s\n' "${MISSING_PERMS[@]}")
-
-The roles/editor role is not sufficient: it can enable APIs and create
+check_perms "The roles/editor role is not sufficient: it can enable APIs and create
 service accounts, but it cannot grant IAM roles. Ask a project owner for
 roles/owner, or for roles/resourcemanager.projectIamAdmin in addition to
-the current role, then re-run this script.
-EOF
-    die "Insufficient permissions on project ${PROJECT_ID}"
-  fi
-  log "Permissions: OK"
-else
-  warn "Continuing without a permission check - a later step may fail"
-fi
+the current role, then re-run this script." \
+  serviceusage.services.enable \
+  iam.serviceAccounts.create \
+  iam.serviceAccountKeys.create \
+  resourcemanager.projects.setIamPolicy
 
 HAS_ORGPOLICY_PERM=false
 if ORGPOLICY_PERM="$(test_perms orgpolicy.policy.set)"; then
@@ -258,38 +501,7 @@ if ORGPOLICY_PERM="$(test_perms orgpolicy.policy.set)"; then
 fi
 
 # ======================= billing pre-flight check ======================
-# Checked before anything else is enabled: an unbilled project fails fast here
-# with a clear message instead of an obscure "services enable" error later.
-log "Enabling Cloud Billing API (needed to read billing status)"
-gcloud services enable cloudbilling.googleapis.com --project="${PROJECT_ID}" \
-  || warn "Could not enable cloudbilling.googleapis.com - billing status may be unreadable"
-
-capture BILLING_STATE gcloud billing projects describe "${PROJECT_ID}" \
-  --format='value(billingEnabled)' || BILLING_STATE="UNKNOWN"
-
-case "${BILLING_STATE}" in
-  True|true)
-    log "Billing: enabled"
-    ;;
-  False|false)
-    cat >&2 <<EOF
-
-This project has no billing account linked, so the Compute Engine API cannot
-be enabled. Link a billing account first, then re-run this script:
-
-  gcloud billing accounts list
-  gcloud billing projects link ${PROJECT_ID} --billing-account=<ACCOUNT_ID>
-
-Or in the console: Billing > Link a billing account. Linking requires the
-roles/billing.user role on the billing account itself.
-EOF
-    die "Billing is not enabled for project ${PROJECT_ID}"
-    ;;
-  *)
-    warn "Could not verify billing status (see error above)"
-    warn "If no billing account is linked, enabling compute.googleapis.com will fail"
-    ;;
-esac
+check_billing
 
 # ================== key-creation policy pre-flight =====================
 log "Enabling preflight APIs: ${PREFLIGHT_APIS[*]}"
