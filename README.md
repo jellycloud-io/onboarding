@@ -122,3 +122,7 @@ Conventions for scripts in this repository:
 
 - Documentation: https://docs.jellycloud.io
 - Support: https://docs.jellycloud.io/support
+
+## License
+
+Licensed under Apache 2.0, see [LICENSE](LICENSE).
