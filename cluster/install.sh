@@ -7,6 +7,12 @@
 #
 # Docs: https://docs.jellycloud.io/configuration/cluster-setup
 #
+# Every input is a parameter, so it runs headless (-y) from IaC or CI. Exit codes:
+#   0 success                      4 prerequisites / pre-flight checks failed
+#   1 aborted or unexpected error  5 Operator install or configuration failed
+#   2 invalid or missing input     6 the Operator did not become ready in time
+#   3 cannot access the cluster    7 platform (cloud) setup failed
+#
 # Compatible with bash 3.2+ (macOS default shell) and Linux.
 
 # Re-run under bash when started as `sh script.sh`: dash, or bash in POSIX
@@ -61,12 +67,25 @@ readonly SCHED_MODE_ANNOTATION="scheduling.jellycloud.io/mode"
 
 readonly GUID_RE='^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
 readonly DNS_LABEL_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+readonly VERSION_RE='^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'
+readonly HELM_VALUE_RE='^[A-Za-z0-9._-]+$'
+readonly API_KEY_RE='^[[:graph:]]{8,}$'
+readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+readonly GCP_ID_RE='^[a-z0-9][a-z0-9.:-]*$'
+readonly GCP_SA_RE='^[a-z0-9][a-z0-9-]*(@[a-z0-9.:-]+)?$'
+
+# Exit codes (see the header)
+readonly E_ABORT=1 E_INPUT=2 E_ACCESS=3 E_PREREQ=4 E_INSTALL=5 E_TIMEOUT=6 E_CLOUD=7
 
 # ---------- options ----------
 ACTION="install"
 CONTEXT=""
 PLATFORM=""
-HELM_COMMAND="${JELLY_HELM_COMMAND:-}"
+API_KEY="${JELLY_API_KEY:-}"
+unset JELLY_API_KEY   # keep the key out of the environment of kubectl, helm, aws, gcloud
+VERSION=""
+ENV_NAME=""
+MINIDEV=""
 NAMESPACES=""
 SEAMLESS=0
 RBAC_VERSION=""
@@ -88,16 +107,18 @@ TIMEOUT=600
 YES=0
 DRY_RUN=0
 FORCE=0
+# Platform-specific options given on the command line, to reject them on another platform
+ECR_OPTS=""
+GAR_OPTS=""
+AKS_OPTS=""
 
 # ---------- state ----------
-RELEASE=""
+readonly RELEASE="$DEFAULT_RELEASE"
+readonly CHART="$SUPERVISOR_CHART"
 HELM_NS=""
-CHART=""
-VERSION=""
-API_KEY=""
-API_KEY_ALONE=0
-ENV_NAME=""
-SETS=()
+ENV_SOURCE=""
+MINIDEV_SOURCE=""
+EXIT_CODE=$E_INPUT   # exit code of die(), set per phase in main()
 K8S_VERSION=""
 K8S_MINOR=0
 SERVER_URL=""
@@ -118,7 +139,9 @@ fi
 log()  { printf '%s[*]%s %s\n' "$C_B" "$C_0" "$(mask "$*")"; }
 ok()   { printf '%s[+]%s %s\n' "$C_G" "$C_0" "$(mask "$*")"; }
 warn() { printf '%s[!]%s %s\n' "$C_Y" "$C_0" "$(mask "$*")" >&2; }
-die()  { printf '%s[x]%s %s\n' "$C_R" "$C_0" "$(mask "$*")" >&2; exit 1; }
+die()  { printf '%s[x]%s %s\n' "$C_R" "$C_0" "$(mask "$*")" >&2; exit "$EXIT_CODE"; }
+# die with a given exit code: fail CODE message
+fail() { EXIT_CODE=$1; shift; die "$@"; }
 step() { printf '\n%s==> %s%s\n' "$C_B" "$*" "$C_0"; }
 done_step() {
   local m="$*"
@@ -142,21 +165,27 @@ Installs or upgrades the JellyCloud Operator on an existing Kubernetes cluster
 setup for AKS, EKS and GKE.
 
 Usage:
-  $0 [options]                 install / upgrade the Operator
-  $0 --uninstall [options]     disconnect the cluster from JellyCloud
+  JELLY_API_KEY=<key> $0 --version <version> [options]   install / upgrade the Operator
+  $0 --uninstall [options]                               disconnect the cluster from JellyCloud
 
-The Helm command:
-  Copy it from the JellyCloud Console (Add > Add Cluster). The installer asks for it
-  (input is hidden), or takes it from --helm-command / env JELLY_HELM_COMMAND.
-  It is parsed, validated and executed without a shell: nothing else is run.
+The installer runs:
+  helm upgrade --install $DEFAULT_RELEASE $SUPERVISOR_CHART --set apiKey=<key> --version <version>
+  with the values below. The JellyCloud Console (Add > Add Cluster) shows the command
+  with your API key and the current version.
+
+Operator (Helm chart):
+  --version VERSION         Supervisor chart version, for example 0.43.1 (required)
+  --api-key KEY             tenant API key (required). Prefer env JELLY_API_KEY: command-line
+                            arguments end up in the shell history. Asked (hidden) if missing.
+  --env NAME                JellyCloud environment (default: the chart's, or the installed value)
+  --minidev NAME            JellyCloud mini dev environment (default: the installed value)
 
 General options:
-  --helm-command CMD        the Helm command from the Console (prefer the prompt or
-                            JELLY_HELM_COMMAND: command-line arguments end up in shell history)
-  --context NAME            kubectl context to use (default: current context)
+  --context NAME            kubectl context to use (default: current context). To use another
+                            kubeconfig file, set KUBECONFIG.
   --platform NAME           aks | eks | gke | other (default: auto-detect)
-  --cluster-name NAME       cloud cluster name (default: detected from the context)
-  --cluster-location LOC    EKS region / GKE region or zone (default: detected)
+  --cluster-name NAME       cluster name in JellyCloud (default: detected from the context)
+  --cluster-location LOC    EKS region / GKE region or zone, for the cloud API calls (default: detected)
   --project ID              GKE: GCP project of the cluster (default: detected)
   --timeout SECONDS         how long to wait for the Operator to become ready (default: $TIMEOUT)
   --skip-cloud-setup        install the Operator only, skip the platform-specific steps
@@ -199,6 +228,12 @@ AKS: clusters with several managed identities
                             Without --aks-namespaces: for the whole cluster (ClusterConfig)
   --aks-namespaces A,B,...  use it only in these namespaces (a WorkloadConfig in each)
 
+Exit codes:
+  0 success                      4 prerequisites / pre-flight checks failed
+  1 aborted or unexpected error  5 Operator install or configuration failed
+  2 invalid or missing input     6 the Operator did not become ready in time
+  3 cannot access the cluster    7 platform (cloud) setup failed
+
 Docs: $DOCS/configuration/cluster-setup
 EOF
 }
@@ -219,16 +254,18 @@ join_list() { split_list "$1" | paste -sd, -; }
 
 tty_available() { [[ -r /dev/tty ]] && { : </dev/tty; } 2>/dev/null; }
 
+no_tty() { fail "$E_INPUT" "No interactive terminal available. ${1:-Rerun with -y and the required options (see --help).}"; }
+
 ask() {
   local v
-  tty_available || die "No interactive terminal available. Rerun with -y and the required options (see --help)."
-  read -rp "$1" v </dev/tty || die "Could not read the answer"
+  tty_available || no_tty
+  read -rp "$1" v </dev/tty || fail "$E_INPUT" "Could not read the answer"
   printf '%s' "$v"
 }
 
 confirm() {
   (( YES )) && return 0
-  tty_available || die "No interactive terminal available. Rerun with -y and the required options (see --help)."
+  tty_available || no_tty
   [[ "$(ask "$1 [y/N] ")" =~ ^[Yy]$ ]]
 }
 
@@ -260,95 +297,156 @@ apply_file() {
   k apply -f "$1"
 }
 
-# ---------- Helm command parsing ----------
-read_helm_command() {
-  local line cmd=""
-  tty_available || die "No Helm command given and no interactive terminal available.
-    Pass it with --helm-command or the JELLY_HELM_COMMAND environment variable."
-  {
-    echo
-    echo "Paste the Helm command from the JellyCloud Console (Add > Add Cluster) and press Enter."
-    echo "The input is hidden because the command contains your tenant API key."
-    printf '> '
-  } >/dev/tty
-  while IFS= read -rs line </dev/tty; do
-    line=${line%$'\r'}
-    if [[ $line == *\\ ]]; then cmd+="${line%\\} "; continue; fi
-    cmd+="$line"
-    break
-  done
-  printf '\n' >/dev/tty
-  HELM_COMMAND=$cmd
-}
-
-add_set() {
-  local flag=$1 val=$2
-  [[ $val == *=* ]] || die "Invalid '$flag $val' in the Helm command (expected key=value)"
-  if [[ $flag == --set && $val =~ ^apiKey=([^,]*)$ ]]; then
-    API_KEY=${BASH_REMATCH[1]}
-    API_KEY_ALONE=1
-    return 0
+# ---------- inputs ----------
+# The tenant API key: --api-key, env JELLY_API_KEY, or a hidden prompt
+read_api_key() {
+  if [[ -z $API_KEY ]]; then
+    (( YES )) && die "The API key is required: set JELLY_API_KEY (or pass --api-key)"
+    tty_available || no_tty "Set JELLY_API_KEY (or pass --api-key)."
+    {
+      echo
+      echo "Paste the tenant API key shown in the JellyCloud Console (Add > Add Cluster) and press Enter."
+      echo "The input is hidden."
+      printf '> '
+    } >/dev/tty
+    IFS= read -rs API_KEY </dev/tty || die "Could not read the API key"
+    printf '\n' >/dev/tty
+    API_KEY=$(trim "${API_KEY%$'\r'}")
   fi
-  if [[ $val =~ (^|,)apiKey=([^,]*) ]]; then API_KEY=${BASH_REMATCH[2]}; fi
-  if [[ $val =~ (^|,)env=([^,]*) ]]; then ENV_NAME=${BASH_REMATCH[2]}; fi
-  SETS+=("$flag" "$val")
+  [[ -n $API_KEY ]] || die "The API key is required"
+  [[ $API_KEY =~ $API_KEY_RE ]] || die "The API key is not valid (at least 8 characters, no spaces). Copy it from the JellyCloud Console again."
 }
 
-parse_helm_command() {
-  local raw=$1 parsed tok n i=0
-  local -a T=() POS=()
+# Each name of a comma-separated list must be a valid namespace name
+check_list_names() {
+  local what=$1 list=$2 ns
+  while IFS= read -r ns; do
+    [[ $ns =~ $DNS_LABEL_RE ]] || die "Invalid namespace name '$ns' in $what"
+  done < <(split_list "$list")
+}
 
-  # Join shell line continuations, flatten whitespace, drop a pasted prompt
-  raw=${raw//\\$'\r\n'/ }
-  raw=${raw//\\$'\n'/ }
-  raw=$(printf '%s' "$raw" | tr '\r\n\t' '   ')
-  raw=$(trim "$raw")
-  raw=${raw#\$ }
-  [[ -n $raw ]] || die "The Helm command is empty"
+# Optional value: must match the pattern when given
+check_value() {
+  local flag=$1 value=$2 re=$3 hint=$4
+  [[ -z $value || $value =~ $re ]] || die "Invalid $flag '$value' ($hint)"
+}
 
-  # Split into words honoring quotes, without evaluating anything
-  parsed=$(printf '%s' "$raw" | xargs -n1 printf '%s\n' 2>/dev/null) \
-    || die "Could not parse the Helm command (unbalanced quotes?). Copy it from the Console again."
-  while IFS= read -r tok; do T+=("$tok"); done <<<"$parsed"
-  n=${#T[@]}
+# Every check that needs no cluster access, before anything is changed
+validate_options() {
+  case $PLATFORM in ""|aks|eks|gke|other) ;; *) die "Invalid --platform '$PLATFORM' (aks, eks, gke or other)" ;; esac
+  case $SCHED_MODE in ""|allowed|forbidden) ;; *) die "Invalid --scheduling-mode '$SCHED_MODE' (allowed or forbidden)" ;; esac
+  case $ECR_MODE in ""|jelly-node|cronjob) ;; *) die "Invalid --ecr-mode '$ECR_MODE' (jelly-node or cronjob)" ;; esac
+  [[ $TIMEOUT =~ ^[0-9]+$ ]] && (( TIMEOUT > 0 )) || die "Invalid --timeout '$TIMEOUT' (seconds)"
+  [[ $ACTION == uninstall ]] && return 0
 
-  (( n >= 3 )) && [[ ${T[0]} == helm ]] && [[ ${T[1]} == upgrade || ${T[1]} == install ]] \
-    || die "This does not look like the JellyCloud Helm command.
-    Expected: helm upgrade --install jellycloud $SUPERVISOR_CHART --set apiKey=... --version ..."
+  [[ -n $VERSION ]] || die "--version is required: the Supervisor chart version shown in the JellyCloud Console, for example 0.43.1"
+  check_value --version "$VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
+  check_value --rbac-version "$RBAC_VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
+  check_value --env "$ENV_NAME" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
+  check_value --minidev "$MINIDEV" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
+  check_value --cluster-name "$CLUSTER_NAME" "$NAME_RE" "letters, digits, '.', '_' and '-' only"
+  check_value --cluster-location "$CLUSTER_LOCATION" '^[a-z0-9-]+$' "a region or zone such as us-east-1 or europe-west1-b"
+  check_value --project "$GCP_PROJECT" "$GCP_ID_RE" "a GCP project ID"
+  check_value --gar-project "$GAR_PROJECT" "$GCP_ID_RE" "a GCP project ID"
+  check_value --gar-service-account "$GAR_SA" "$GCP_SA_RE" "a service account name or email"
+  check_value --ecr-region "$ECR_REGION" '^[a-z0-9-]+$' "a region such as us-east-1"
+  check_value --ecr-service-account "$ECR_SERVICE_ACCOUNT" '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$' "a service account name"
+  check_value --ecr-role-arn "$ECR_ROLE_ARN" '^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+' "expected arn:aws:iam::<account>:role/<name>"
+  check_value --aks-client-id "$AKS_CLIENT_ID" "$GUID_RE" "expected the managed identity's client ID, a GUID"
 
-  i=2
-  while (( i < n )); do
-    tok=${T[i]}
-    case $tok in
-      --install|-i) ;;
-      --set|--set-string|--set-json)
-        (( i + 1 < n )) || die "Option $tok in the Helm command has no value"
-        add_set "$tok" "${T[i+1]}"; i=$((i + 1)) ;;
-      --set=*|--set-string=*|--set-json=*) add_set "${tok%%=*}" "${tok#*=}" ;;
-      --version)
-        (( i + 1 < n )) || die "Option --version in the Helm command has no value"
-        VERSION=${T[i+1]}; i=$((i + 1)) ;;
-      --version=*) VERSION=${tok#*=} ;;
-      -n|--namespace)
-        (( i + 1 < n )) || die "Option $tok in the Helm command has no value"
-        HELM_NS=${T[i+1]}; i=$((i + 1)) ;;
-      --namespace=*) HELM_NS=${tok#*=} ;;
-      --timeout) i=$((i + 1)) ;;   # the installer sets its own timeout
-      --timeout=*|--create-namespace|--wait|--atomic|--debug) ;;
-      -*) die "Unsupported option '$tok' in the Helm command.
-    Paste the command exactly as shown in the JellyCloud Console, or contact JellyCloud support." ;;
-      *) POS+=("$tok") ;;
-    esac
-    i=$((i + 1))
-  done
+  [[ -z $NAMESPACES ]] || NAMESPACES=$(join_list "$NAMESPACES")
+  [[ -z $ECR_NAMESPACES ]] || ECR_NAMESPACES=$(join_list "$ECR_NAMESPACES")
+  [[ -z $AKS_NAMESPACES ]] || AKS_NAMESPACES=$(join_list "$AKS_NAMESPACES")
+  check_list_names --namespaces "$NAMESPACES"
+  check_list_names --ecr-namespaces "$ECR_NAMESPACES"
+  check_list_names --aks-namespaces "$AKS_NAMESPACES"
+  if [[ -n $NAMESPACES && $SEAMLESS == 1 ]]; then die "--namespaces and --seamless cannot be used together"; fi
 
-  (( ${#POS[@]} == 2 )) || die "Expected a release name and a chart in the Helm command, got: ${POS[*]:-nothing}"
-  RELEASE=${POS[0]}
-  CHART=${POS[1]}
-  [[ $RELEASE =~ $DNS_LABEL_RE ]] || die "Invalid release name '$RELEASE'"
-  [[ $CHART == "$SUPERVISOR_CHART" ]] || die "Unexpected chart '$CHART'. The JellyCloud chart is $SUPERVISOR_CHART"
-  [[ -n $API_KEY ]] || die "The Helm command has no apiKey. Copy the full command from the JellyCloud Console."
-  [[ -n $VERSION ]] || warn "The Helm command has no --version, the latest chart version will be installed"
+  if (( SKIP_CLOUD )) && [[ -n $ECR_OPTS$GAR_OPTS$AKS_OPTS ]]; then
+    die "--skip-cloud-setup cannot be combined with${ECR_OPTS}${GAR_OPTS}${AKS_OPTS}"
+  fi
+  if [[ $ECR_MODE == jelly-node && -n $ECR_NAMESPACES ]]; then
+    die "--ecr-namespaces is for --ecr-mode cronjob. The jelly-node mode covers all namespaces."
+  fi
+  if [[ $ECR_MODE == cronjob && -z $ECR_NAMESPACES ]] && (( YES )); then
+    die "--ecr-mode cronjob needs --ecr-namespaces"
+  fi
+  if [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} || -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]]; then
+    [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} && -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]] \
+      || die "Set both AWS_ECR_ACCESS_KEY_ID and AWS_ECR_SECRET_ACCESS_KEY"
+    [[ -z $ECR_ROLE_ARN ]] || die "Use either --ecr-role-arn or AWS_ECR_ACCESS_KEY_ID / AWS_ECR_SECRET_ACCESS_KEY, not both"
+    [[ $ECR_MODE != jelly-node ]] || die "AWS_ECR_ACCESS_KEY_ID / AWS_ECR_SECRET_ACCESS_KEY work only with --ecr-mode cronjob.
+    The jelly-node mode uses an IAM role: unset them, or pass --ecr-mode cronjob --ecr-namespaces ..."
+  fi
+  if [[ -n $AKS_NAMESPACES && -z $AKS_CLIENT_ID ]]; then die "--aks-namespaces needs --aks-client-id"; fi
+
+  read_api_key
+}
+
+# Platform-specific options must match the platform, and what they need must be there before installing
+validate_platform_options() {
+  local p
+  case $PLATFORM in eks) p=EKS ;; gke) p=GKE ;; aks) p=AKS ;; *) p="'$PLATFORM'" ;; esac
+  [[ -z $ECR_OPTS || $PLATFORM == eks ]] || die "${ECR_OPTS# }: for EKS clusters only, but this cluster is $p"
+  [[ -z $GAR_OPTS || $PLATFORM == gke ]] || die "${GAR_OPTS# }: for GKE clusters only, but this cluster is $p"
+  [[ -z $AKS_OPTS || $PLATFORM == aks ]] || die "${AKS_OPTS# }: for AKS clusters only, but this cluster is $p"
+  # Detection sets these only on EKS / GKE, so here they come from the command line
+  [[ -z $CLUSTER_LOCATION || $PLATFORM == eks || $PLATFORM == gke ]] \
+    || die "--cluster-location applies to EKS and GKE only, but the cluster is $p"
+  [[ -z $GCP_PROJECT || $PLATFORM == gke ]] || die "--project applies to GKE only, but the cluster is $p"
+  (( SKIP_CLOUD )) && return 0
+
+  case $PLATFORM in
+    eks)
+      [[ -n $ECR_OPTS ]] || return 0
+      if [[ -z $ECR_MODE ]]; then
+        if [[ -n $ECR_NAMESPACES ]]; then ECR_MODE=cronjob; else ECR_MODE=jelly-node; fi
+      fi
+      if [[ $ECR_MODE == jelly-node && ( -n $ECR_REGION || $ECR_SERVICE_ACCOUNT != default ) ]]; then
+        die "--ecr-region and --ecr-service-account are for --ecr-mode cronjob (with --ecr-namespaces)"
+      fi
+      [[ -z $ECR_NAMESPACES ]] || check_namespaces_exist "--ecr-namespaces" "$ECR_NAMESPACES"
+      if [[ $ECR_MODE == cronjob ]]; then
+        ECR_REGION=${ECR_REGION:-$CLUSTER_LOCATION}
+        require_value ECR_REGION --ecr-region "ECR region"
+      fi
+      # Without a role or a static key, the installer creates the IAM role
+      if [[ -z $ECR_ROLE_ARN && -z ${AWS_ECR_ACCESS_KEY_ID:-} ]]; then
+        require_value CLUSTER_NAME --cluster-name "EKS cluster name"
+        require_value CLUSTER_LOCATION --cluster-location "EKS cluster region"
+        have aws || fail "$E_PREREQ" "The AWS CLI is needed to create the IAM role for ECR access.
+    Install it (https://aws.amazon.com/cli/), or pass an existing role with --ecr-role-arn."
+      fi
+      ;;
+    gke)
+      [[ -n $GAR_SA ]] || return 0
+      require_value GCP_PROJECT --project "GCP project ID of the cluster"
+      have gcloud || fail "$E_PREREQ" "gcloud is needed for the Artifact Registry setup: https://cloud.google.com/sdk/docs/install"
+      ;;
+    aks)
+      [[ -z $AKS_NAMESPACES ]] || check_namespaces_exist "--aks-namespaces" "$AKS_NAMESPACES"
+      ;;
+  esac
+  return 0
+}
+
+# On upgrade, keep the environment of the installed release unless a new one is given:
+# helm upgrade would otherwise reset it to the chart default.
+keep_release_values() {
+  local values v
+  [[ -n $ENV_NAME ]] && ENV_SOURCE="--env"
+  [[ -n $MINIDEV ]] && MINIDEV_SOURCE="--minidev"
+  [[ -n $EXISTING_NS ]] || return 0
+  values=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' || true)
+  if [[ -z $ENV_NAME ]]; then
+    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; ENV_SOURCE="kept from the installed release"; fi
+  fi
+  if [[ -z $MINIDEV ]]; then
+    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"minidev":"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then MINIDEV=$v; MINIDEV_SOURCE="kept from the installed release"; fi
+  fi
+  return 0
 }
 
 # ---------- cluster inspection ----------
@@ -560,10 +658,10 @@ detect_cluster_identity() {
 require_value() {
   local var=$1 flag=$2 prompt=$3 v
   [[ -n ${!var} ]] && return 0
-  (( YES )) && die "Could not detect it automatically, pass $flag"
-  tty_available || die "No interactive terminal available. Pass $flag"
+  (( YES )) && fail "$E_INPUT" "$prompt: could not detect it automatically, pass $flag"
+  tty_available || no_tty "Pass $flag"
   v=$(trim "$(ask "$prompt: ")")
-  [[ -n $v ]] || die "$prompt is required"
+  [[ -n $v ]] || fail "$E_INPUT" "$prompt is required"
   printf -v "$var" '%s' "$v"
 }
 
@@ -591,7 +689,7 @@ check_unsupported_modes() {
   local msg="$auto is not supported: it does not allow external node providers.
     Use a cluster with regular (self-managed or managed) node groups. See $DOCS/supported-platforms"
   (( FORCE )) && { warn "$msg"; return 0; }
-  die "$msg"
+  fail "$E_PREREQ" "$msg"
 }
 
 # Convert Kubernetes quantities to millicores / MiB
@@ -652,7 +750,7 @@ preflight_checks() {
   fi
 
   if (( problems )); then
-    (( FORCE )) || die "Pre-flight checks failed (see above). Fix the problems or rerun with --force."
+    (( FORCE )) || fail "$E_PREREQ" "Pre-flight checks failed (see above). Fix the problems or rerun with --force."
     warn "Continuing because of --force"
   fi
 }
@@ -680,21 +778,20 @@ check_namespaces_exist() {
 # ---------- install ----------
 install_supervisor() {
   step "Installing the JellyCloud Operator"
-  local values_file=""
-  local -a args=(upgrade --install "$RELEASE" "$CHART" --namespace "$HELM_NS" --wait --timeout "${TIMEOUT}s")
-  [[ -n $VERSION ]] && args+=(--version "$VERSION")
-
-  if (( API_KEY_ALONE )); then
-    # Keep the API key out of the process list: pass it in a private values file
-    values_file="$TMP_DIR/values.yaml"
-    ( umask 077; printf 'apiKey: "%s"\n' "$(printf '%s' "$API_KEY" | sed 's/\\/\\\\/g; s/"/\\"/g')" >"$values_file" )
-    args+=(--values "$values_file")
-  fi
-  (( ${#SETS[@]} )) && args+=("${SETS[@]}")
+  # The JellyCloud Helm command:
+  #   helm upgrade --install jellycloud <chart> --set apiKey=<key> --version <version> [--set env=...]
+  # The API key goes in a private values file to keep it out of the process list.
+  local values_file="$TMP_DIR/values.yaml"
+  ( umask 077; printf 'apiKey: "%s"\n' "$(printf '%s' "$API_KEY" | sed 's/\\/\\\\/g; s/"/\\"/g')" >"$values_file" )
+  local -a args=(upgrade --install "$RELEASE" "$CHART" --version "$VERSION" --values "$values_file"
+    --namespace "$HELM_NS" --wait --timeout "${TIMEOUT}s")
+  [[ -n $ENV_NAME ]] && args+=(--set "env=$ENV_NAME")
+  [[ -n $MINIDEV ]] && args+=(--set "minidev=$MINIDEV")
   [[ -n $NAMESPACES ]] && args+=(--set security.namespaced=true)
 
   run h "${args[@]}" || die "helm install failed. Check the output above; you can safely rerun the installer."
-  done_step "Operator release '$RELEASE' installed in namespace '$HELM_NS'${VERSION:+ (version $VERSION)}"
+  rm -f "$values_file"
+  done_step "Operator release '$RELEASE' installed in namespace '$HELM_NS' (version $VERSION)"
 }
 
 # Wait until the jelly namespace pods are ready and the ClusterConfig exists
@@ -713,7 +810,7 @@ wait_operator_ready() {
     if (( SECONDS >= deadline )); then
       warn "The Operator did not become ready in ${TIMEOUT}s. Current state:"
       k -n "$JELLY_NS" get pods >&2 2>&1 || true
-      die "Check the pods with:  kubectl -n $JELLY_NS describe pods
+      fail "$E_TIMEOUT" "Check the pods with:  kubectl -n $JELLY_NS describe pods
     The installer is safe to rerun once the problem is fixed (or rerun with a larger --timeout)."
     fi
     local now="pods ready: $((total - not_ready))/$total"
@@ -744,7 +841,7 @@ configure_selective_mode() {
   if [[ -n $removed ]]; then
     warn "JellyCloud will LOSE access to: $removed
     Pods of these namespaces that run on JellyCloud nodes will get stuck. Move them off JellyCloud nodes first."
-    confirm "Remove access to these namespaces?" || die "Aborted"
+    confirm "Remove access to these namespaces?" || fail "$E_ABORT" "Aborted"
   fi
 
   local -a args=(upgrade --install "$RBAC_RELEASE" "$RBAC_CHART" -n "$JELLY_NS" --wait --timeout "${TIMEOUT}s"
@@ -1112,7 +1209,7 @@ setup_gke_gar() {
     if [[ -z $pool ]]; then
       warn "Workload Identity does not appear to be enabled on cluster $CLUSTER_NAME. Enable it with:
     gcloud container clusters update $CLUSTER_NAME --location $CLUSTER_LOCATION --project $GCP_PROJECT --workload-pool=$GCP_PROJECT.svc.id.goog"
-      confirm "Continue anyway?" || die "Aborted"
+      confirm "Continue anyway?" || fail "$E_ABORT" "Aborted"
     fi
   fi
   pool=${pool:-$GCP_PROJECT.svc.id.goog}
@@ -1200,14 +1297,14 @@ EOF
 
 # ---------- uninstall ----------
 uninstall() {
-  find_existing_release "${RELEASE:-$DEFAULT_RELEASE}"
-  [[ -n $EXISTING_NS ]] || die "JellyCloud release '${RELEASE:-$DEFAULT_RELEASE}' not found in context '$CONTEXT'"
-  RELEASE=${RELEASE:-$DEFAULT_RELEASE}
+  find_existing_release "$RELEASE"
+  [[ -n $EXISTING_NS ]] || fail "$E_INPUT" "JellyCloud release '$RELEASE' not found in context '$CONTEXT'"
   log "Context:  $CONTEXT"
   log "Release:  $RELEASE ($EXISTING_CHART) in namespace $EXISTING_NS"
   warn "Disconnecting stops all workloads running on JellyCloud nodes and purges JellyCloud metadata.
     JellyCloud-managed persistent volumes are kept (and removed after 24h if the cluster is not reconnected)."
-  confirm "Disconnect this cluster from JellyCloud?" || die "Aborted"
+  confirm "Disconnect this cluster from JellyCloud?" || fail "$E_ABORT" "Aborted"
+  EXIT_CODE=$E_INSTALL
 
   find_existing_release "$RBAC_RELEASE"
   if [[ -n $EXISTING_NS ]]; then run h uninstall "$RBAC_RELEASE" -n "$EXISTING_NS" --wait; fi
@@ -1237,7 +1334,10 @@ uninstall() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --helm-command) need_arg "$@"; HELM_COMMAND=$2; shift 2 ;;
+      --api-key) need_arg "$@"; API_KEY=$2; shift 2 ;;
+      --version) need_arg "$@"; VERSION=$2; shift 2 ;;
+      --env) need_arg "$@"; ENV_NAME=$2; shift 2 ;;
+      --minidev) need_arg "$@"; MINIDEV=$2; shift 2 ;;
       --context) need_arg "$@"; CONTEXT=$2; shift 2 ;;
       --platform) need_arg "$@"; PLATFORM=$(lc "$2"); PLATFORM_SOURCE="--platform"; shift 2 ;;
       --cluster-name) need_arg "$@"; CLUSTER_NAME=$2; shift 2 ;;
@@ -1247,15 +1347,15 @@ parse_args() {
       --seamless) SEAMLESS=1; shift ;;
       --rbac-version) need_arg "$@"; RBAC_VERSION=$2; shift 2 ;;
       --scheduling-mode) need_arg "$@"; SCHED_MODE=$2; shift 2 ;;
-      --ecr-mode) need_arg "$@"; ECR_MODE=$(lc "$2"); shift 2 ;;
-      --ecr-namespaces) need_arg "$@"; ECR_NAMESPACES=$2; shift 2 ;;
-      --ecr-service-account) need_arg "$@"; ECR_SERVICE_ACCOUNT=$2; shift 2 ;;
-      --ecr-region) need_arg "$@"; ECR_REGION=$2; shift 2 ;;
-      --ecr-role-arn) need_arg "$@"; ECR_ROLE_ARN=$2; shift 2 ;;
-      --gar-service-account) need_arg "$@"; GAR_SA=$2; shift 2 ;;
-      --gar-project) need_arg "$@"; GAR_PROJECT=$2; shift 2 ;;
-      --aks-client-id) need_arg "$@"; AKS_CLIENT_ID=$2; shift 2 ;;
-      --aks-namespaces) need_arg "$@"; AKS_NAMESPACES=$2; shift 2 ;;
+      --ecr-mode) need_arg "$@"; ECR_MODE=$(lc "$2"); ECR_OPTS+=" $1"; shift 2 ;;
+      --ecr-namespaces) need_arg "$@"; ECR_NAMESPACES=$2; ECR_OPTS+=" $1"; shift 2 ;;
+      --ecr-service-account) need_arg "$@"; ECR_SERVICE_ACCOUNT=$2; ECR_OPTS+=" $1"; shift 2 ;;
+      --ecr-region) need_arg "$@"; ECR_REGION=$2; ECR_OPTS+=" $1"; shift 2 ;;
+      --ecr-role-arn) need_arg "$@"; ECR_ROLE_ARN=$2; ECR_OPTS+=" $1"; shift 2 ;;
+      --gar-service-account) need_arg "$@"; GAR_SA=$2; GAR_OPTS+=" $1"; shift 2 ;;
+      --gar-project) need_arg "$@"; GAR_PROJECT=$2; GAR_OPTS+=" $1"; shift 2 ;;
+      --aks-client-id) need_arg "$@"; AKS_CLIENT_ID=$2; AKS_OPTS+=" $1"; shift 2 ;;
+      --aks-namespaces) need_arg "$@"; AKS_NAMESPACES=$2; AKS_OPTS+=" $1"; shift 2 ;;
       --skip-cloud-setup) SKIP_CLOUD=1; shift ;;
       --timeout) need_arg "$@"; TIMEOUT=$2; shift 2 ;;
       --uninstall) ACTION=uninstall; shift ;;
@@ -1263,54 +1363,47 @@ parse_args() {
       --dry-run) DRY_RUN=1; shift ;;
       --force) FORCE=1; shift ;;
       -h|--help) usage; exit 0 ;;
+      --helm-command) die "--helm-command was removed. Pass the values instead:
+    JELLY_API_KEY=<key> $0 --version <version> [--env <env>]" ;;
       *) usage >&2; die "Unknown argument: $1" ;;
     esac
   done
-
-  case $PLATFORM in ""|aks|eks|gke|other) ;; *) die "Invalid --platform '$PLATFORM' (aks, eks, gke or other)" ;; esac
-  case $SCHED_MODE in ""|allowed|forbidden) ;; *) die "Invalid --scheduling-mode '$SCHED_MODE' (allowed or forbidden)" ;; esac
-  case $ECR_MODE in ""|jelly-node|cronjob) ;; *) die "Invalid --ecr-mode '$ECR_MODE' (jelly-node or cronjob)" ;; esac
-  if [[ $ECR_MODE == jelly-node && -n $ECR_NAMESPACES ]]; then
-    die "--ecr-namespaces is for --ecr-mode cronjob. The jelly-node mode covers all namespaces."
+  if [[ -n ${JELLY_HELM_COMMAND:-} ]]; then
+    die "JELLY_HELM_COMMAND is no longer supported. Set JELLY_API_KEY and pass --version (see --help)."
   fi
-  if [[ -n $ECR_ROLE_ARN && ! $ECR_ROLE_ARN =~ ^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+ ]]; then
-    die "Invalid --ecr-role-arn '$ECR_ROLE_ARN' (expected arn:aws:iam::<account>:role/<name>)"
-  fi
-  [[ $TIMEOUT =~ ^[0-9]+$ ]] || die "Invalid --timeout '$TIMEOUT'"
-  [[ -n $NAMESPACES ]] && NAMESPACES=$(join_list "$NAMESPACES")
-  if [[ -n $NAMESPACES && $SEAMLESS == 1 ]]; then die "--namespaces and --seamless cannot be used together"; fi
   return 0
 }
 
 main() {
+  # Inputs first: fail before touching the cluster
+  EXIT_CODE=$E_INPUT
   parse_args "$@"
-  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/${SCRIPT_NAME}.XXXXXX") || die "Cannot create a temporary directory"
+  validate_options
+  TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/${SCRIPT_NAME}.XXXXXX") || fail "$E_ABORT" "Cannot create a temporary directory"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  trap 'echo >&2; die "Interrupted by user"' INT
+  trap 'echo >&2; fail 130 "Interrupted by user"' INT
 
+  EXIT_CODE=$E_PREREQ
   check_tools
+  EXIT_CODE=$E_ACCESS
   connect_cluster
 
-  if [[ $ACTION == uninstall ]]; then uninstall; exit 0; fi
+  if [[ $ACTION == uninstall ]]; then EXIT_CODE=$E_INSTALL; uninstall; exit 0; fi
 
-  # The Helm command from the Console
-  [[ -n $HELM_COMMAND ]] || read_helm_command
-  parse_helm_command "$HELM_COMMAND"
-  HELM_COMMAND=""
-
-  # Platform
+  # Platform, and the options that depend on it
+  EXIT_CODE=$E_INPUT
   detect_node_cloud
   [[ -n $PLATFORM ]] || detect_platform
   check_platform_matches
   detect_cluster_identity
+  check_value "cluster name" "$CLUSTER_NAME" "$NAME_RE" "pass a valid --cluster-name"
   check_unsupported_modes
+  validate_platform_options
 
-  # Existing installation: reuse its namespace and keep selective mode
+  # Existing installation: reuse its namespace, environment and selective mode
   find_existing_release "$RELEASE"
+  keep_release_values
   if [[ -n $EXISTING_NS ]]; then
-    if [[ -n $HELM_NS && $HELM_NS != "$EXISTING_NS" ]]; then
-      die "Release '$RELEASE' is already installed in namespace '$EXISTING_NS', but the command targets '$HELM_NS'"
-    fi
     HELM_NS=$EXISTING_NS
     if [[ -z $NAMESPACES && $SEAMLESS == 0 ]] && h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null \
         | tr -d '\n ' | grep -q '"namespaced":true'; then
@@ -1326,14 +1419,16 @@ main() {
   fi
   [[ -z $NAMESPACES ]] || check_namespaces_exist "--namespaces" "$NAMESPACES"
 
+  EXIT_CODE=$E_PREREQ
   preflight_checks
 
   step "Summary"
   log "Context:       $CONTEXT"
   log "Platform:      $PLATFORM ($PLATFORM_SOURCE)${CLUSTER_NAME:+, cluster $CLUSTER_NAME}${CLUSTER_LOCATION:+, $CLUSTER_LOCATION}${GCP_PROJECT:+, project $GCP_PROJECT}"
   log "Kubernetes:    $K8S_VERSION"
-  log "Release:       $RELEASE in namespace $HELM_NS ($CHART${VERSION:+ $VERSION})"
-  [[ -n $ENV_NAME ]] && log "Environment:   $ENV_NAME"
+  log "Release:       $RELEASE in namespace $HELM_NS ($CHART $VERSION)"
+  [[ -n $ENV_NAME ]] && log "Environment:   $ENV_NAME${ENV_SOURCE:+ ($ENV_SOURCE)}"
+  [[ -n $MINIDEV ]] && log "Mini dev:      $MINIDEV${MINIDEV_SOURCE:+ ($MINIDEV_SOURCE)}"
   if [[ -n $EXISTING_NS ]]; then
     log "Action:        upgrade (installed: $EXISTING_CHART)"
   else
@@ -1342,14 +1437,16 @@ main() {
   if [[ -n $NAMESPACES ]]; then log "Access mode:   selective ($NAMESPACES)"; else log "Access mode:   seamless (all namespaces)"; fi
   [[ -n $SCHED_MODE ]] && log "Scheduling:    $SCHED_MODE"
   (( DRY_RUN )) && warn "Dry run: nothing will be changed"
-  confirm "Continue?" || die "Aborted"
+  confirm "Continue?" || fail "$E_ABORT" "Aborted"
 
+  EXIT_CODE=$E_INSTALL
   install_supervisor
   wait_operator_ready
   configure_cluster_name
   configure_selective_mode
   configure_scheduling_mode
 
+  EXIT_CODE=$E_CLOUD
   if (( SKIP_CLOUD )); then
     log "Skipping the platform-specific setup (--skip-cloud-setup)"
   else
