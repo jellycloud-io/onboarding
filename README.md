@@ -21,12 +21,15 @@ Getting started usually takes two steps. You can do them in either order.
 
 ### 1. Connect a cluster
 
-In the [JellyCloud Console](https://console.jellycloud.io), click **Add > Add Cluster** and copy the
-Helm command. Then run the installer against your cluster. It asks for the command, and the input is hidden:
+In the [JellyCloud Console](https://console.jellycloud.io), click **Add > Add Cluster**. The Console shows
+your tenant API key and the Operator version. Run the installer against your cluster with them:
 
 ```bash
-bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh)
+JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
 ```
+
+Without `JELLY_API_KEY`, the installer asks for the key, and the input is hidden. Add `-y` to run it
+without questions, for example from Terraform or CI.
 
 The installer detects whether the cluster is AKS, EKS or GKE. It checks that the cluster is
 supported, installs the Operator, waits until it is ready, and offers the optional setup for
@@ -71,10 +74,10 @@ with an API key or token in the Console. See [Cloud Providers](https://docs.jell
   ```
 - **Prefer `bash <(curl ...)` over `curl ... | bash`.** The scripts ask questions, and with a pipe the
   script itself occupies standard input. Started with `sh`, a script restarts itself under bash.
-- **Keep secrets out of your history.** The Helm command from the Console contains your tenant API key.
-  Paste it at the installer's prompt, or pass it in the `JELLY_HELM_COMMAND` environment variable,
-  not as a command-line argument. The installer never prints the key, and it passes the key to Helm
-  through a private temporary values file instead of the command line.
+- **Keep secrets out of your history.** Pass your tenant API key in the `JELLY_API_KEY` environment
+  variable or at the installer's prompt, not with `--api-key`, because command-line arguments end up in
+  the shell history. The installer never prints the key, and it passes the key to Helm through a
+  private temporary values file instead of the command line.
 - **Rerunning is safe.** All scripts are idempotent: they detect what already exists and only add
   what is missing. The cluster installer and the AWS and Azure scripts also have an option to undo
   their changes (`--uninstall` or `--offboard`).

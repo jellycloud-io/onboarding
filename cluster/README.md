@@ -4,17 +4,19 @@
 applies the setup specific to AKS, EKS or GKE.
 
 ```bash
-bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh)
+JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
 ```
+
+The JellyCloud Console (**Add > Add Cluster**) shows the command with your API key and the current version.
 
 ## What it does
 
 1. **Connects to the cluster.** It uses the current `kubectl` context, or the one given with `--context`.
-2. **Reads the Helm command.** Copy it from the Console (**Add > Add Cluster**). The command is
-   generated per tenant and contains your API key. The installer **does not execute the pasted text**.
-   It splits the command into arguments and checks the release, the chart
-   (`oci://registry-1.docker.io/jellycloud/supervisor`), the version and the `--set` values. Then it runs
-   `helm` itself. A command with any other chart or option is rejected.
+2. **Checks every input before changing anything.** The Helm command is fixed:
+   `helm upgrade --install jellycloud oci://registry-1.docker.io/jellycloud/supervisor --set apiKey=<key> --version <version>`.
+   Only its values are inputs: the API key (`JELLY_API_KEY`, `--api-key` or a hidden prompt), `--version`
+   (required), and optionally `--env` and `--minidev`. Invalid values, options that do not apply to the
+   platform, and namespaces that do not exist stop the installer before the cluster is changed.
 3. **Detects the platform.** It works from the server version (`-eks-`, `-gke.`), the API server URL
    (`*.eks.amazonaws.com`, `*.azmk8s.io`), the context name (`gke_…`, `arn:aws:eks:…`) and the node labels.
    Oracle OKE is detected and handled as `other`. If the platform cannot be detected, the installer asks.
@@ -29,6 +31,7 @@ bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh)
 5. **Installs the Operator** with `helm upgrade --install … --wait`. Then it waits until all pods in the
    `jelly` namespace are ready and the `ClusterConfig` resource exists.
    - If the release already exists, the installer upgrades it **in its current namespace**.
+   - On an upgrade, the installed `env` and `minidev` values are kept unless `--env` or `--minidev` is given.
    - A cluster that runs in selective mode **stays in selective mode**.
 6. **Configures access and policies** (optional):
    - `--namespaces`: selective mode (`security.namespaced=true` plus the `namespaced-rbac` chart).
@@ -115,17 +118,18 @@ the Object (principal) ID.
 
 ## Examples
 
-Interactive. The installer asks for the Helm command and the optional steps:
+The examples below assume `export JELLY_API_KEY='<api-key>'`.
+
+Interactive. The installer asks for the API key if it is not set, and for the optional steps:
 
 ```bash
-./install.sh
+./install.sh --version 0.43.1
 ```
 
-Non-interactive (CI), with the Helm command taken from an environment variable:
+Headless (IaC or CI): no questions, every input is a parameter:
 
 ```bash
-export JELLY_HELM_COMMAND='helm upgrade --install jellycloud oci://registry-1.docker.io/jellycloud/supervisor --set apiKey=… --version …'
-./install.sh -y --context my-cluster
+./install.sh -y --version 0.43.1 --context my-cluster
 ```
 
 Selective mode, with JellyCloud scheduling only workloads that opt in:
@@ -181,8 +185,11 @@ Disconnect the cluster:
 
 | Option | Description |
 |---|---|
-| `--helm-command CMD` | The Helm command from the Console. Prefer the interactive prompt or `JELLY_HELM_COMMAND`, because arguments end up in the shell history. |
-| `--context NAME` | kubectl context (default: current) |
+| `--version V` | **Required.** Supervisor chart version, as shown in the Console |
+| `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY` or the prompt, because arguments end up in the shell history. |
+| `--env NAME` | JellyCloud environment (default: the chart default, or the installed value on upgrade) |
+| `--minidev NAME` | JellyCloud mini dev environment (default: the installed value on upgrade) |
+| `--context NAME` | kubectl context (default: current). For another kubeconfig file, set `KUBECONFIG`. |
 | `--platform aks\|eks\|gke\|other` | Skip auto-detection |
 | `--cluster-name`, `--cluster-location`, `--project` | Cloud identity of the cluster, used for the EKS and GKE steps. Detected from the context name when possible. |
 | `--namespaces A,B` | Selective mode. Always pass the **complete** list. |
@@ -203,6 +210,26 @@ Disconnect the cluster:
 | `--dry-run` | Print the changes without applying them |
 | `--force` | Continue even if a blocking pre-flight check fails |
 | `--uninstall` | `helm uninstall` the Operator and the `namespaced-rbac` release |
+
+The EKS options (`--ecr-*`), the GKE options (`--gar-*`, `--project`) and the AKS options (`--aks-*`) are
+rejected on other platforms and with `--skip-cloud-setup`.
+
+## Headless mode and exit codes
+
+With `-y`, the installer asks nothing. Optional steps run only when their options are given, and a
+missing required value stops it with exit code 2. All checks that need no change to the cluster run
+before the Operator is installed.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | Aborted, or an unexpected error |
+| 2 | Invalid or missing input |
+| 3 | Cannot access the cluster (context, credentials, network) |
+| 4 | Prerequisites or pre-flight checks failed (tools, Kubernetes version, permissions, unsupported platform) |
+| 5 | The Operator install or configuration failed (Helm, `ClusterConfig`) |
+| 6 | The Operator did not become ready within `--timeout` |
+| 7 | The platform setup failed (ECR, Artifact Registry, AKS identity) |
 
 ## Permissions
 
