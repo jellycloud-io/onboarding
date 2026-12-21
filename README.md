@@ -12,7 +12,7 @@ Scripts that connect your infrastructure to [JellyCloud](https://docs.jellycloud
 | [`cluster/install.sh`](cluster/) | Installs or upgrades the Operator, configures access mode, `ClusterConfig` and registry access (ECR, Artifact Registry, AKS managed identities) | Any machine with `kubectl` and `helm` access to the cluster |
 | [`onboarding/aws/onboard.sh`](onboarding/aws/) | Creates the cross-account IAM role JellyCloud assumes | AWS CloudShell or a machine with the AWS CLI |
 | [`onboarding/azure/onboard.sh`](onboarding/azure/) | Creates the JellyCloud service principal and assigns roles on a subscription | Azure Cloud Shell or a machine with the Azure CLI |
-| [`onboarding/gcp/onboard.sh`](onboarding/gcp/) | Creates a service account with the required roles and hands over its JSON key | Google Cloud Shell or a machine with `gcloud` |
+| [`onboarding/gcp/onboard.sh`](onboarding/gcp/) | Grants roles on a project to the JellyCloud service account, with no service accounts or keys in your project | Google Cloud Shell or a machine with `gcloud` |
 | [`onboarding/oracle/onboard.sh`](onboarding/oracle/) | Creates a compartment-scoped user, group and policy, uploads an API key and validates access | OCI Cloud Shell or a machine with the OCI CLI |
 
 ## Quick start
@@ -79,7 +79,7 @@ with an API key or token in the Console. See [Cloud Providers](https://docs.jell
   the shell history. The installer never prints the key, and it passes the key to Helm through a
   private temporary values file instead of the command line.
 - **Rerunning is safe.** All scripts are idempotent: they detect what already exists and only add
-  what is missing. The cluster installer and the AWS and Azure scripts also have an option to undo
+  what is missing. The cluster installer and the AWS, Azure and GCP scripts also have an option to undo
   their changes (`--uninstall` or `--offboard`).
 
 ## Repository layout
@@ -91,7 +91,7 @@ cluster/
 onboarding/
   aws/onboard.sh        IAM role for JellyCloud
   azure/onboard.sh      Service principal + role assignments
-  gcp/onboard.sh        Service account + JSON key
+  gcp/onboard.sh        Roles for the JellyCloud service account (or legacy key)
   oracle/onboard.sh     Compartment-scoped user, group, policy + API key
   */README.md
 .github/workflows/      CI: syntax check and ShellCheck
