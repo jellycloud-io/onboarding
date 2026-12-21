@@ -60,6 +60,8 @@ readonly GCP_SA_RE='^[a-z0-9][a-z0-9-]*(@[a-z0-9.:-]+)?$'
 readonly GCP_SA_EMAIL_RE='^[^@[:space:]]+@[^@[:space:]]+\.gserviceaccount\.com$'
 readonly TAINT_KEY_RE='^[A-Za-z0-9./_-]*$'
 readonly VALUES_HASH_ANNOTATION="jellycloud\\.io/cluster-config-values-hash"
+readonly VALUES_REJECTED_ANNOTATION="jellycloud\\.io/cluster-config-values-rejected-hash"
+readonly VALUES_ERROR_ANNOTATION="jellycloud\\.io/cluster-config-values-error"
 
 # Exit codes (see the header)
 readonly E_ABORT=1 E_INPUT=2 E_ACCESS=3 E_PREREQ=4 E_INSTALL=5 E_TIMEOUT=6 E_CLOUD=7
@@ -971,14 +973,21 @@ wait_operator_ready() {
     sleep 5
   done
 
-  # The controller applies the clusterConfig values and records their hash on the ClusterConfig
+  # The controller applies the clusterConfig values and records their hash on the ClusterConfig,
+  # or the hash and the reason when the API server rejects them
   [[ -n $VALUES_HASH ]] || return 0
-  local applied
+  local applied rejected
   while :; do
     applied=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath="{.metadata.annotations.$VALUES_HASH_ANNOTATION}" 2>/dev/null || true)
     if [[ $applied == "$VALUES_HASH" ]]; then
       done_step "ClusterConfig updated from the values file"
       return 0
+    fi
+    rejected=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath="{.metadata.annotations.$VALUES_REJECTED_ANNOTATION}" 2>/dev/null || true)
+    if [[ $rejected == "$VALUES_HASH" ]]; then
+      fail "$E_INSTALL" "The ClusterConfig rejected the clusterConfig values in $VALUES_FILE:
+      $(k get "$CC_KIND" "$CC_NAME" -o jsonpath="{.metadata.annotations.$VALUES_ERROR_ANNOTATION}" 2>/dev/null || true)
+    Fix the values file and rerun the installer. The ClusterConfig was not changed."
     fi
     if (( SECONDS >= deadline )); then
       fail "$E_TIMEOUT" "The controller did not apply the clusterConfig values in ${TIMEOUT}s. Check its log:
