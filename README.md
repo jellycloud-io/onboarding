@@ -101,7 +101,7 @@ onboarding/
 
 | Script | Tools | Shell |
 |---|---|---|
-| `cluster/install.sh` | `kubectl`, `helm` 3.8+ (OCI support), plus `aws` for EKS IRSA setup or `gcloud` for GKE Artifact Registry setup | bash 3.2+ (macOS default works) |
+| `cluster/install.sh` | `kubectl`, `helm` 3.8+ (OCI support), plus `gcloud` for GKE Artifact Registry setup | bash 3.2+ (macOS default works) |
 | `onboarding/aws/onboard.sh` | AWS CLI v2 | bash 3.2+ |
 | `onboarding/azure/onboard.sh` | Azure CLI | bash 3.2+ |
 | `onboarding/gcp/onboard.sh` | `gcloud`, `curl` | bash 3.2+ (Google Cloud Shell recommended) |

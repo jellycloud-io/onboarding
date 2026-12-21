@@ -9,112 +9,216 @@ JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/in
 
 The JellyCloud Console (**Add > Add Cluster**) shows the command with your API key and the current version.
 
+The first run writes every setting to a Helm values file, `jellycloud-values.yaml` in the current
+directory. Later runs apply that file as is; `--force` runs all checks again and updates it. The same file
+works with plain `helm`, for example in CI or GitOps. See [Values file](#values-file).
+
 ## What it does
 
+**If the values file already exists** and `--force` is not given, the installer applies it as is. It says so,
+connects to the cluster, checks the chart version and the file against the chart's schema, shows a summary,
+and runs steps 9 and 10 below. It does not detect the platform, ask questions, run the pre-flight checks or
+make cloud calls, and it does not change the file. Options that change settings (`--env`, `--namespaces`,
+`--ecr-role-arn` and the like) are refused without `--force`.
+
+**Otherwise** (no values file yet, or `--force`) it runs every step:
+
 1. **Connects to the cluster.** It uses the current `kubectl` context, or the one given with `--context`.
-2. **Checks every input before changing anything.** The Helm command is fixed:
-   `helm upgrade --install jellycloud oci://registry-1.docker.io/jellycloud/supervisor --set apiKey=<key> --version <version>`.
-   Only its values are inputs: the API key (`JELLY_API_KEY`, `--api-key` or a hidden prompt), `--version`
-   (required), and optionally `--env` and `--minidev`. Invalid values, options that do not apply to the
-   platform, and namespaces that do not exist stop the installer before the cluster is changed.
-3. **Detects the platform.** It works from the server version (`-eks-`, `-gke.`), the API server URL
-   (`*.eks.amazonaws.com`, `*.azmk8s.io`), the context name (`gke_…`, `arn:aws:eks:…`) and the node labels.
-   Oracle OKE is detected and handled as `other`. If the platform cannot be detected, the installer asks.
-   In non-interactive mode, pass `--platform`. A platform that does not match the cloud of the nodes
-   (their `providerID`) is rejected, unless `--force` is given.
-4. **Runs pre-flight checks:**
+2. **Checks every input before changing anything.** It reads the values file (`--values`, default
+   `jellycloud-values.yaml`) if it exists. Then it checks the API key (`JELLY_API_KEY`, `--api-key` or a hidden
+   prompt), `--version` (required) and the other options. It also checks that the chart version exists and
+   accepts the installer's values.
+3. **Detects the platform** from the nodes, unless `--platform` is given:
+   - first their `providerID`: `aws://` is EKS, `gce://` is GKE, `azure://` is AKS, Oracle (`ocid1.…`) is `other`;
+   - then their labels: `eks.amazonaws.com/…`, `cloud.google.com/gke-…`, `kubernetes.azure.com/…`.
+
+   If neither matches, the installer asks. In non-interactive mode it stops: pass `--platform`.
+   On GKE it needs the project, location and cluster name. They are read from a `gke_<project>_<location>_<name>`
+   context. If the context was renamed, the installer asks for them, or in non-interactive mode stops:
+   pass `--project`, `--cluster-location` and `--cluster-name`.
+4. **Resolves each setting** in this order: its option, then the values file, then a question (interactive
+   runs only). A setting the values file already has is not asked again.
+5. **Runs pre-flight checks:**
    - Kubernetes 1.33 or newer.
    - Cluster-admin permissions.
-   - A node with 2 vCPUs and 4 GB of memory for the Operator.
+   - A node with 2 vCPUs and 4 GB of memory that the Operator pods can run on. A node is skipped if it has a
+     `NoSchedule` or `NoExecute` taint they do not tolerate. If every node has such a taint, an interactive run
+     offers to tolerate it (see [Taints](#taints)).
    - The cluster is not **GKE Autopilot** or **EKS Auto Mode**. Neither is supported, because they do not
      allow external node providers.
-5. **Installs the Operator** with `helm upgrade --install … --wait`. Then it waits until all pods in the
-   `jelly` namespace are ready and the `ClusterConfig` resource exists.
+   - The merged values pass the chart's own schema (`helm template`, no cluster changes).
+6. **Shows a summary** and asks for confirmation.
+7. **Makes the GKE cloud calls** for Artifact Registry, if any (see [GKE: Artifact Registry](#gke-artifact-registry)).
+8. **Writes the values file.**
+9. **Installs the Operator** with `helm upgrade --install … -f <values file> --wait`:
+   - New installs go to the `jelly` namespace (`--namespace jelly --create-namespace`).
    - If the release already exists, the installer upgrades it **in its current namespace**.
-   - On an upgrade, the installed `env` and `minidev` values are kept unless `--env` or `--minidev` is given.
    - A cluster that runs in selective mode **stays in selective mode**.
-6. **Configures access and policies** (optional):
-   - `--namespaces`: selective mode (`security.namespaced=true` plus the `namespaced-rbac` chart).
-     If the new list drops a namespace, the installer warns and asks for confirmation first.
-   - `--scheduling-mode`: the cluster-wide default in `ClusterConfig` (`allowed` or `forbidden`).
-7. **Applies the platform-specific setup** (optional, asked interactively):
 
-| Platform | Setup | What the installer creates |
-|---|---|---|
-| **EKS** | Pull private images from **Amazon ECR** on JellyCloud nodes. These nodes cannot use the EKS instance profile. | By default an IAM role for `jelly/jelly-node`, registered in `ClusterConfig`. Optionally a pull-secret CronJob per namespace. See [EKS: Amazon ECR](#eks-amazon-ecr). |
-| **GKE** | Pull images from **Artifact Registry** through Workload Identity. | A GCP service account (`jellycloud-gar-reader` by default), granted `roles/artifactregistry.reader`. Kubernetes SA `jelly/jelly-node` is bound to it (`roles/iam.workloadIdentityUser`), and it is registered in `ClusterConfig` under `spec.credentials.gcp.serviceAccount`. |
-| **AKS** | Clusters with **several managed identities**: choose the identity JellyCloud uses. | `spec.credentials.azure.clientID` in `ClusterConfig` (whole cluster) or in a `WorkloadConfig` per namespace. See [AKS: managed identities](#aks-managed-identities). |
-| Other | — | Nothing. Any conformant Kubernetes 1.33+ works without extra setup. |
+   Then it waits until all pods in the `jelly` namespace are ready. If the values have `clusterConfig`
+   settings, it also waits until the Operator has applied them to the `ClusterConfig`.
+10. **Configures selective mode** with `--namespaces`: `security.namespaced: true` plus the `namespaced-rbac`
+    chart. If the new list drops a namespace, the installer warns and asks for confirmation first.
 
 The steps follow [Cluster Setup](https://docs.jellycloud.io/configuration/cluster-setup).
 
+## Values file
+
+The installer never stores the API key in the file. It passes the key to `helm` through a temporary private
+file. A run updates only the settings it was given and keeps everything else in the file. Comments are not
+kept.
+
+```yaml
+env: stage
+common:
+  tolerations:
+  - key: dedicated
+    operator: Equal
+    value: db
+    effect: NoSchedule
+clusterConfig:              # applied by the Operator to the ClusterConfig resource
+  global:
+    clusterName: prod-1
+  scheduling:
+    mode: forbidden
+  credentials:
+    aws:
+      roleARN: arn:aws:iam::123456789012:role/jelly-ecr
+```
+
+`clusterConfig` follows the `spec` of the `ClusterConfig` resource
+(`kubectl get clusterconfig cluster-config -o yaml`). The Operator applies it whenever it changes:
+
+| In `clusterConfig` | Effect on the `ClusterConfig` |
+|---|---|
+| Key missing | The field is left as it is (Console or `kubectl` changes stay). |
+| A value | The field is set. |
+| `""` or `[]` | The field is removed. |
+
+When the Operator creates the `ClusterConfig`, it fills in the cluster name and, on AKS, the kubelet
+identity, but only for keys that `clusterConfig` leaves out. A key in the values file, even `""`, wins.
+
+The Operator applies the values only when they change. If you change a field in the Console later, your
+change stays until the values change again.
+
+To use the file without the installer:
+
+```bash
+helm upgrade --install jellycloud oci://registry-1.docker.io/jellycloud/supervisor --version <version> \
+  --namespace jelly --create-namespace -f jellycloud-values.yaml --set apiKey=<key>
+```
+
+## Platform setup
+
+| Platform | Setup | What the installer changes |
+|---|---|---|
+| **EKS** | Pull private images from **Amazon ECR** on JellyCloud nodes. These nodes cannot use the EKS instance profile. | Nothing by default. Optionally a dedicated IAM role for `jelly/jelly-node`. See [EKS: Amazon ECR](#eks-amazon-ecr). |
+| **GKE** | Pull images from **Artifact Registry** through Workload Identity. | Nothing by default. With a GCP service account: see [GKE: Artifact Registry](#gke-artifact-registry). |
+| **AKS** | Choose the managed identity JellyCloud nodes use. | Nothing by default (the kubelet identity). Optionally a dedicated identity. See [AKS: managed identities](#aks-managed-identities). |
+| Other | — | Nothing. Any conformant Kubernetes 1.33+ works without extra setup. |
+
 ### EKS: Amazon ECR
 
-JellyCloud nodes run outside your EKS node groups, so they cannot use the EC2 instance profile to pull
-from ECR. The installer offers two ways, chosen with `--ecr-mode` or interactively.
+JellyCloud creates the image pull secrets for ECR images itself, in every namespace. It authenticates as
+the Kubernetes service account `jelly/jelly-node`. Nothing is created in your namespaces, and you do not
+attach pull secrets to your workloads.
 
-**`jelly-node` (default, recommended).** JellyCloud nodes authenticate as the Kubernetes service account
-`jelly/jelly-node` and fetch ECR credentials themselves, for every namespace. The installer:
+By default it uses the cluster's existing IAM roles. To give it a dedicated IAM role instead (IRSA), pass
+`--ecr-role-arn ARN`, or enter the ARN when the installer asks. An empty answer, or `--ecr-role-arn ''`, goes
+back to the existing roles. The installer makes no AWS IAM calls: create the role yourself, for example in
+Terraform. It needs:
 
-1. Creates the IAM role `jellycloud-ecr-<cluster>` with `AmazonEC2ContainerRegistryReadOnly`, or updates it
-   if it exists. The trust policy allows only `system:serviceaccount:jelly:jelly-node` through the cluster's
-   IAM OIDC provider (IRSA). To use your own role instead, pass `--ecr-role-arn`. That role must trust
-   `system:serviceaccount:jelly:jelly-node` and allow ECR reads.
-2. Registers the role in the `ClusterConfig`:
+- a trust policy for `system:serviceaccount:jelly:jelly-node` through the cluster's IAM OIDC provider;
+- the `AmazonEC2ContainerRegistryReadOnly` policy, or equivalent ECR read access.
 
-   ```yaml
-   spec:
-     credentials:
-       aws:
-         roleARN: arn:aws:iam::<account>:role/jellycloud-ecr-<cluster>
-   ```
+The role goes in the values file. The Operator annotates `jelly/jelly-node` with it and restarts the
+JellyCloud node pods:
 
-Nothing is created in your namespaces, and no pull secrets are needed.
+```yaml
+clusterConfig:
+  credentials:
+    aws:
+      roleARN: arn:aws:iam::<account>:role/<role>
+```
 
-**`cronjob` (optional).** Use it when the `jelly-node` role is not an option, for example when only a static
-access key is allowed. Pass `--ecr-mode cronjob --ecr-namespaces apps,web` (`--ecr-namespaces` alone also
-selects this mode). In each namespace the installer creates:
+### GKE: Artifact Registry
 
-- the ServiceAccount `registry-refresher`, the Role `ecr-secret-writer` and a RoleBinding;
-- the CronJob `ecr-token-refresh`, which refreshes the `ecr-pull` secret every 6 hours. Its pods carry the
-  annotation `scheduling.jellycloud.io/mode: forbidden`, so they stay on the regular EKS nodes;
-- the first token, right away, by running the CronJob once.
+JellyCloud nodes pull from Artifact Registry as the Kubernetes service account `jelly/jelly-node`, through a
+GCP service account (Workload Identity). Pass it with `--gar-service-account` (name or email), put it in the
+values file, or enter it when the installer asks. An empty answer, or `-y` without it, skips this setup.
 
-The installer then attaches `ecr-pull` to the workload service account (`--ecr-service-account`, default
-`default`). The refresher authenticates with IRSA: the same `jellycloud-ecr-<cluster>` role, trusted by the
-`registry-refresher` service accounts. Or it uses a static access key: set `AWS_ECR_ACCESS_KEY_ID` and
-`AWS_ECR_SECRET_ACCESS_KEY`.
+The installer checks whether the service account exists:
 
-Both modes can share the role: when the installer updates it, it keeps the service accounts the role
-already trusts.
+| Service account | What the installer does |
+|---|---|
+| **Exists** | Uses it as is: it must already read your registries (`roles/artifactregistry.reader`). |
+| **New name** | Creates it in the cluster's project and grants it `roles/artifactregistry.reader` on the project (or on `--gar-project`). |
+
+In both cases it then binds the service account to `jelly/jelly-node` (`roles/iam.workloadIdentityUser`
+for `<project>.svc.id.goog[jelly/jelly-node]`), and writes it to the values file:
+
+```yaml
+clusterConfig:
+  credentials:
+    gcp:
+      serviceAccount: <name>@<project>.iam.gserviceaccount.com
+```
+
+The installer makes these calls before `helm`. A service account from another project must already exist.
+Workload Identity must be enabled on the cluster. If the service account comes from the values file and
+`gcloud` is not installed, the installer skips the binding check.
+
+**Changing or removing it.** Pass another service account, or `--gar-service-account ''` to remove it. The
+previous service account keeps its roles, because it may be used elsewhere. Its binding to `jelly/jelly-node`
+is no longer needed: an interactive run offers to remove it, and `-y` prints the `gcloud` command to remove it.
 
 ### AKS: managed identities
 
-Only clusters with several managed identities need this. Single-identity clusters work without setup.
+By default JellyCloud nodes use the cluster's kubelet identity: the Operator sets it in the `ClusterConfig`
+when it creates it, unless the values file has `clusterConfig.credentials.azure.clientID`. To use a dedicated
+managed identity for the whole cluster, pass `--aks-client-id <guid>`, or enter it when the installer asks.
+An empty answer leaves the key out of the values file. `--aks-client-id ''` removes the client ID from the
+`ClusterConfig`; the Operator does not fill in the kubelet identity again.
 
-- **Whole cluster:** `--aks-client-id <guid>` sets `spec.credentials.azure.clientID` in the `ClusterConfig`.
-- **Some namespaces:** `--aks-client-id <guid> --aks-namespaces data,ml` creates this `WorkloadConfig` in each
-  namespace. It has no `target`, so it applies to every workload in the namespace:
-
-  ```yaml
-  apiVersion: controller.jellycloud.io/v1alpha1
-  kind: WorkloadConfig
-  metadata:
-    name: jellycloud-azure-identity
-    namespace: data
-    labels:
-      app.kubernetes.io/managed-by: jellycloud-installer
-  spec:
-    credentials:
-      azure:
-        clientID: "<client-id>"
-  ```
-
-The namespace label `azure.jellycloud.io/client-id` is deprecated. If one of the given namespaces still has
-it, the installer removes it, because the label would take precedence over the `WorkloadConfig`.
+```yaml
+clusterConfig:
+  credentials:
+    azure:
+      clientID: "<client-id>"
+```
 
 The Client ID is shown in the Azure Portal under **Managed Identities > (identity) > Overview**. Do not use
 the Object (principal) ID.
+
+To use another identity in some namespaces only, apply a `WorkloadConfig` without a `target` in each of
+them. It applies to every workload in the namespace:
+
+```yaml
+apiVersion: controller.jellycloud.io/v1alpha1
+kind: WorkloadConfig
+metadata:
+  name: azure-identity
+  namespace: data
+spec:
+  credentials:
+    azure:
+      clientID: "<client-id>"
+```
+
+## Taints
+
+If your nodes have taints, the Operator pods need matching tolerations, in `common.tolerations` of the values
+file. Pass them with `--toleration KEY[=VALUE][:EFFECT[:SECONDS]]`, once per taint:
+
+| `--toleration` | Toleration |
+|---|---|
+| `workload=database:NoSchedule` | `key: workload`, `operator: Equal`, `value: database`, `effect: NoSchedule` |
+| `dedicated:NoExecute:3600` | `key: dedicated`, `operator: Exists`, `effect: NoExecute`, `tolerationSeconds: 3600` |
+| `''` | No tolerations (clears the list) |
+
+`--toleration` options replace the whole list in the values file. For other forms, edit the file. If every
+node has a `NoSchedule` or `NoExecute` taint that the pods do not tolerate, an interactive run lists the
+taints and offers to tolerate them. A `-y` run stops (exit code 4) unless `--ignore-checks` is given.
 
 ## Examples
 
@@ -123,56 +227,62 @@ The examples below assume `export JELLY_API_KEY='<api-key>'`.
 Interactive. The installer asks for the API key if it is not set, and for the optional steps:
 
 ```bash
-./install.sh --version 0.43.1
+./install.sh --version 0.44.0
 ```
 
-Headless (IaC or CI): no questions, every input is a parameter:
+Headless (IaC or CI): no questions, the settings come from the options and the values file:
 
 ```bash
-./install.sh -y --version 0.43.1 --context my-cluster
+./install.sh -y --version 0.44.0 --context my-cluster --values clusters/my-cluster.yaml
+```
+
+Upgrade with the existing values file, as is:
+
+```bash
+./install.sh -y --version 0.45.0
+```
+
+Change a setting in an existing values file (runs all checks again and updates the file):
+
+```bash
+./install.sh --version 0.44.0 --force --scheduling-mode allowed
 ```
 
 Selective mode, with JellyCloud scheduling only workloads that opt in:
 
 ```bash
-./install.sh --namespaces team-a,team-b --scheduling-mode forbidden
+./install.sh --version 0.44.0 --namespaces team-a,team-b --scheduling-mode forbidden
 ```
 
-EKS with ECR images, credentials through `jelly-node` (IRSA role created automatically):
+Nodes tainted for a database workload:
 
 ```bash
-./install.sh --ecr-mode jelly-node
+./install.sh --version 0.44.0 --toleration workload=database:NoSchedule
 ```
 
-EKS with an existing IAM role (it must trust `system:serviceaccount:jelly:jelly-node`):
+EKS with a dedicated IAM role for ECR pulls (it must trust `system:serviceaccount:jelly:jelly-node`):
 
 ```bash
-./install.sh --ecr-role-arn arn:aws:iam::123456789012:role/my-ecr-reader
+./install.sh --version 0.44.0 --ecr-role-arn arn:aws:iam::123456789012:role/my-ecr-reader
 ```
 
-EKS with a pull-secret CronJob in the `apps` and `web` namespaces instead:
+GKE with a new service account that reads the registries of another project:
 
 ```bash
-./install.sh --ecr-mode cronjob --ecr-namespaces apps,web
+./install.sh --version 0.44.0 --gar-service-account jellycloud-gar-reader --gar-project my-registry-project
 ```
 
-GKE with Artifact Registry in another project:
+AKS with a dedicated managed identity:
 
 ```bash
-./install.sh --gar-service-account jellycloud-gar-reader --gar-project my-registry-project
+./install.sh --version 0.44.0 --aks-client-id 00000000-0000-0000-0000-000000000000
 ```
 
-AKS with one managed identity for the whole cluster, and a dedicated one for the `data` namespace:
+Write the values file without changing the cluster, review it, then apply it:
 
 ```bash
-./install.sh --aks-client-id 00000000-0000-0000-0000-000000000000
-./install.sh --aks-client-id 11111111-1111-1111-1111-111111111111 --aks-namespaces data
-```
-
-Preview without changing anything:
-
-```bash
-./install.sh --dry-run
+./install.sh --version 0.44.0 --dry-run
+./install.sh --version 0.44.0
 ```
 
 Disconnect the cluster:
@@ -183,74 +293,70 @@ Disconnect the cluster:
 
 ## Options
 
+Options that take a value marked *clearable* accept `''`: it removes the setting from the `ClusterConfig`.
+
 | Option | Description |
 |---|---|
 | `--version V` | **Required.** Supervisor chart version, as shown in the Console |
 | `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY` or the prompt, because arguments end up in the shell history. |
-| `--env NAME` | JellyCloud environment (default: the chart default, or the installed value on upgrade) |
-| `--minidev NAME` | JellyCloud mini dev environment (default: the installed value on upgrade) |
+| `-f`, `--values FILE` | Values file (default: `jellycloud-values.yaml`). Written by the first run, then applied as is. |
+| `--force` | With an existing values file: run all checks again and update the file with the options given |
+| `--env NAME` | JellyCloud environment (default: the values file, else `prod`) |
+| `--toleration SPEC` | Toleration for the Operator pods, repeatable. See [Taints](#taints). |
 | `--context NAME` | kubectl context (default: current). For another kubeconfig file, set `KUBECONFIG`. |
-| `--platform aks\|eks\|gke\|other` | Skip auto-detection |
-| `--cluster-name`, `--cluster-location`, `--project` | Cloud identity of the cluster, used for the EKS and GKE steps. Detected from the context name when possible. |
+| `--platform eks\|gke\|aks\|other` | Skip detection. `aws`, `gcp` and `azure` are accepted for `eks`, `gke` and `aks`. |
+| `--cluster-name NAME` | Cluster name in JellyCloud and, on EKS and GKE, the cloud cluster name. Default: the values file, else detected from the context name. |
+| `--cluster-location`, `--project` | Cloud identity of the cluster, used for the EKS and GKE steps. Detected from the context name when possible. Required on GKE when the context was renamed. |
 | `--namespaces A,B` | Selective mode. Always pass the **complete** list. |
 | `--seamless` | Switch from selective mode back to cluster-wide access |
 | `--rbac-version V` | Version of the `namespaced-rbac` chart (default: the Supervisor version) |
 | `--scheduling-mode allowed\|forbidden` | Cluster-wide default mode of operation |
-| `--ecr-mode jelly-node\|cronjob` | EKS: how JellyCloud nodes get ECR credentials (default: `jelly-node`, or `cronjob` when `--ecr-namespaces` is given) |
-| `--ecr-role-arn ARN` | EKS: existing IAM role for IRSA |
-| `--ecr-namespaces A,B` | EKS, `cronjob` mode: namespaces that pull from ECR |
-| `--ecr-service-account SA` | EKS, `cronjob` mode: service account that gets the pull secret (default: `default`) |
-| `--ecr-region R` | EKS, `cronjob` mode: ECR region (default: cluster region) |
-| `--gar-service-account SA` | GKE: GCP service account name or email |
-| `--gar-project ID` | GKE: project hosting the registries |
-| `--aks-client-id GUID`, `--aks-namespaces A,B` | AKS: managed identity, for the whole cluster or only for the given namespaces |
-| `--skip-cloud-setup` | Install the Operator only |
+| `--ecr-role-arn ARN` | EKS, clearable: dedicated IAM role for ECR pulls through `jelly/jelly-node` (default: the existing roles) |
+| `--gar-service-account SA` | GKE, clearable: GCP service account, name or email. Used as is if it exists, created with `roles/artifactregistry.reader` if not. |
+| `--gar-project ID` | GKE: project a new service account gets read access to (default: the cluster project) |
+| `--aks-client-id GUID` | AKS, clearable: dedicated managed identity for the whole cluster (default: the kubelet identity) |
+| `--skip-cloud-setup` | Ask nothing about the platform and make no cloud calls |
 | `--timeout S` | Readiness timeout in seconds (default: 600) |
-| `-y`, `--yes` | Non-interactive. Optional steps run only when their options are given. |
-| `--dry-run` | Print the changes without applying them |
-| `--force` | Continue even if a blocking pre-flight check fails |
+| `-y`, `--yes` | Non-interactive. Settings come from the options and the values file only. |
+| `--dry-run` | Run the checks and write the values file, but change nothing in the cluster or the cloud. A later run without `--dry-run` applies the file as is. |
+| `--ignore-checks` | Continue even if a blocking pre-flight check fails |
 | `--uninstall` | `helm uninstall` the Operator and the `namespaced-rbac` release |
 
-The EKS options (`--ecr-*`), the GKE options (`--gar-*`, `--project`) and the AKS options (`--aks-*`) are
-rejected on other platforms and with `--skip-cloud-setup`.
+The EKS option (`--ecr-role-arn`), the GKE options (`--gar-*`, `--project`) and the AKS option
+(`--aks-client-id`) are rejected on other platforms.
 
 ## Headless mode and exit codes
 
-With `-y`, the installer asks nothing. Optional steps run only when their options are given, and a
-missing required value stops it with exit code 2. All checks that need no change to the cluster run
-before the Operator is installed.
+With `-y`, the installer asks nothing. Optional steps run only when the options or the values file have
+them, and a missing required value stops it with exit code 2. All checks that need no change to the cluster
+run before anything is changed.
 
 | Code | Meaning |
 |---|---|
 | 0 | Success |
 | 1 | Aborted, or an unexpected error |
-| 2 | Invalid or missing input |
+| 2 | Invalid or missing input, including values that do not pass the chart's schema |
 | 3 | Cannot access the cluster (context, credentials, network) |
-| 4 | Prerequisites or pre-flight checks failed (tools, Kubernetes version, permissions, unsupported platform) |
-| 5 | The Operator install or configuration failed (Helm, `ClusterConfig`) |
-| 6 | The Operator did not become ready within `--timeout` |
-| 7 | The platform setup failed (ECR, Artifact Registry, AKS identity) |
+| 4 | Prerequisites or pre-flight checks failed (tools, chart version, Kubernetes version, permissions, node taints, unsupported platform) |
+| 5 | The Operator install or configuration failed (Helm, selective mode) |
+| 6 | The Operator did not become ready, or did not apply the `clusterConfig` values, within `--timeout` |
+| 7 | The platform setup failed (Artifact Registry) |
 
 ## Permissions
 
 - **Kubernetes:** cluster-admin. The Operator installs CRDs and cluster-scoped RBAC.
-- **EKS ECR setup** (both modes, unless you pass `--ecr-role-arn` or use an access key):
-  - `eks:DescribeCluster`, `iam:GetOpenIDConnectProvider`, `iam:GetRole`, `iam:CreateRole`,
-    `iam:UpdateAssumeRolePolicy` and `iam:AttachRolePolicy`.
-  - The cluster needs an IAM OIDC provider. If it is missing, create it with
-    `eksctl utils associate-iam-oidc-provider --cluster <name> --approve`.
-- **GKE Artifact Registry setup:** `roles/iam.serviceAccountAdmin` and `roles/resourcemanager.projectIamAdmin`
-  (or Owner) on the project. Workload Identity must be enabled on the cluster.
+- **EKS:** no AWS IAM permissions. A dedicated ECR role is created outside the installer, and the cluster
+  needs an IAM OIDC provider for it (`eksctl utils associate-iam-oidc-provider --cluster <name> --approve`).
+- **GKE Artifact Registry setup:** `roles/iam.serviceAccountAdmin` on the service account's project. For a new
+  service account, also `roles/resourcemanager.projectIamAdmin` on the project it reads from (or Owner).
+  Workload Identity must be enabled on the cluster.
 
 ## Uninstall
 
-`--uninstall` runs `helm uninstall` for the Operator. On disconnect, JellyCloud stops the workloads
-running on its nodes and purges its metadata. Persistent volumes are kept. JellyCloud deletes them
-after 24 hours if the cluster is not reconnected.
+`--uninstall` runs `helm uninstall` for the Operator. A release installed in the `jelly` namespace also
+removes that namespace. On disconnect, JellyCloud stops the workloads running on its nodes and purges its
+metadata. Persistent volumes are kept. JellyCloud deletes them after 24 hours if the cluster is not
+reconnected.
 
-Some resources stay in place, because your workloads may still use them:
-
-- Kubernetes resources the installer created for registry access (`cronjob` mode) and the AKS
-  `WorkloadConfig`s. They carry the label
-  `app.kubernetes.io/managed-by=jellycloud-installer`, and the installer prints the command to delete them.
-- The cloud-side IAM role or GCP service account. Delete these yourself if you no longer need them.
+The GCP service account created for Artifact Registry stays in place, and so does the values file. Delete
+them yourself if you no longer need them.
