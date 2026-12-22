@@ -472,7 +472,6 @@ expect_rc 0
 expect_log "Action:        upgrade"
 expect_log "Using it as is (-y)"
 expect_log "keeping"
-expect_log "ClusterConfig: no changes"
 expect_no_log "Updating the ClusterConfig"
 expect "values file (unchanged)" "$(checksum "$VF")" "$sum"
 expect_log "Operator release 'jellycloud' installed in namespace '$NEW_NS'"
@@ -507,7 +506,6 @@ section "4.2 No options: the ClusterConfig settings are kept, no patch"
 inst dry-kept -f "$VF" --dry-run ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"}
 expect_rc 0
 expect_log "keeping"
-expect_log "ClusterConfig: no changes"
 expect_no_log "kubectl patch"
 
 CASE="dry-platform"

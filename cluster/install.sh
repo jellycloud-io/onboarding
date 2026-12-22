@@ -75,7 +75,6 @@ unset JELLY_API_KEY   # keep the key out of the environment of kubectl, helm, aw
 VERSION=""
 VALUES_FILE="jellycloud-values.yaml"
 ENV_NAME=""
-ENV_SOURCE=""
 NAMESPACES=""
 SEAMLESS=0
 RBAC_VERSION=""
@@ -119,9 +118,8 @@ VCHART=""          # local chart that reads and merges values files (helm templa
 OVR=()             # tolerations set by this run: helm --set-json arguments, written to the values file
 WRITE_VALUES=0     # write the values file: tolerations given, accepted or generated again
 NAMESPACED=""      # security.namespaced for helm: true | false | "" (the values file or the chart default)
-# The ClusterConfig before this run (upgrades): the settings it has are kept unless an option changes them
-CC_EXISTS=0
-CUR_CLUSTER_NAME="" CUR_SCHED_MODE="" CUR_ROLE_ARN="" CUR_GAR_SA="" CUR_AKS_ID=""
+# The credentials of the ClusterConfig before this run (upgrades): kept unless an option changes them
+CUR_ROLE_ARN="" CUR_GAR_SA="" CUR_AKS_ID=""
 
 # ---------- output ----------
 if [[ -t 2 ]]; then
@@ -772,12 +770,12 @@ preflight_checks() {
 # gives one: helm upgrade would otherwise reset it to the chart default.
 keep_release_values() {
   local v
-  if [[ -n $ENV_NAME ]]; then ENV_SOURCE="--env"; return 0; fi
-  if rv_get "$TMP_DIR/file.txt" env >/dev/null; then ENV_SOURCE="values file"; return 0; fi
+  [[ -z $ENV_NAME ]] || return 0
+  ! rv_get "$TMP_DIR/file.txt" env >/dev/null || return 0
   [[ -n $EXISTING_NS ]] || return 0
   v=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' \
     | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1 || true)
-  if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; ENV_SOURCE="kept from the installed release"; fi
+  if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; fi
   return 0
 }
 
@@ -1054,9 +1052,8 @@ configure_selective_mode() {
 # The ClusterConfig before this run. A new install has none yet: the Operator creates it with its defaults.
 read_cluster_config() {
   local out
-  out=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath='{.spec.global.clusterName}{"|"}{.spec.scheduling.mode}{"|"}{.spec.credentials.aws.roleARN}{"|"}{.spec.credentials.gcp.serviceAccount}{"|"}{.spec.credentials.azure.clientID}' 2>/dev/null) || return 0
-  CC_EXISTS=1
-  IFS='|' read -r CUR_CLUSTER_NAME CUR_SCHED_MODE CUR_ROLE_ARN CUR_GAR_SA CUR_AKS_ID <<<"$out"
+  out=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath='{.spec.credentials.aws.roleARN}{"|"}{.spec.credentials.gcp.serviceAccount}{"|"}{.spec.credentials.azure.clientID}' 2>/dev/null) || return 0
+  IFS='|' read -r CUR_ROLE_ARN CUR_GAR_SA CUR_AKS_ID <<<"$out"
 }
 
 # One merge patch with the settings given (option or answer); "" removes a field. Nothing else is
