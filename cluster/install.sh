@@ -2,17 +2,21 @@
 # JellyCloud Operator installer
 #
 # Installs or upgrades the JellyCloud Operator (Supervisor Helm chart) on an
-# existing Kubernetes cluster. The first run checks every input and the cluster, writes
-# the Helm values file (jellycloud-values.yaml), runs the platform setup that needs
-# cloud calls (GKE), and only then runs helm with that file. Later runs apply an existing
-# values file as is; --force runs the checks again and updates the file. Safe to run again.
+# existing Kubernetes cluster:
+#   1. checks the inputs, asks for what is missing and determines the platform
+#   2. checks the node taints and, when they keep the JellyCloud pods off, writes the
+#      tolerations to the Helm values file (jellycloud-values.yaml, common.tolerations)
+#   3. runs helm --wait; the Operator creates the default ClusterConfig
+#   4. updates the ClusterConfig with the settings given (cluster name, scheduling mode,
+#      ECR role, GCP service account, Azure client ID) and runs the GKE setup
+# Safe to run again.
 #
 # Docs: https://docs.jellycloud.io/configuration/cluster-setup
 #
 # Every input is a parameter, so it runs headless (-y) from IaC or CI. Exit codes:
 #   0 success                      4 prerequisites / pre-flight checks failed
 #   1 aborted or unexpected error  5 Operator install or configuration failed
-#   2 invalid or missing input     6 the Operator did not become ready in time
+#   2 invalid or missing input     6 no ClusterConfig in time
 #   3 cannot access the cluster    7 platform (cloud) setup failed
 #
 # Compatible with bash 3.2+ (macOS default shell) and Linux.
@@ -57,11 +61,7 @@ readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 readonly GCP_ID_RE='^[a-z0-9][a-z0-9.:-]*$'
 readonly ROLE_ARN_RE='^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+'
 readonly GCP_SA_RE='^[a-z0-9][a-z0-9-]*(@[a-z0-9.:-]+)?$'
-readonly GCP_SA_EMAIL_RE='^[^@[:space:]]+@[^@[:space:]]+\.gserviceaccount\.com$'
 readonly TAINT_KEY_RE='^[A-Za-z0-9./_-]*$'
-readonly VALUES_HASH_ANNOTATION="jellycloud\\.io/cluster-config-values-hash"
-readonly VALUES_REJECTED_ANNOTATION="jellycloud\\.io/cluster-config-values-rejected-hash"
-readonly VALUES_ERROR_ANNOTATION="jellycloud\\.io/cluster-config-values-error"
 
 # Exit codes (see the header)
 readonly E_ABORT=1 E_INPUT=2 E_ACCESS=3 E_PREREQ=4 E_INSTALL=5 E_TIMEOUT=6 E_CLOUD=7
@@ -75,6 +75,7 @@ unset JELLY_API_KEY   # keep the key out of the environment of kubectl, helm, aw
 VERSION=""
 VALUES_FILE="jellycloud-values.yaml"
 ENV_NAME=""
+ENV_SOURCE=""
 NAMESPACES=""
 SEAMLESS=0
 RBAC_VERSION=""
@@ -83,7 +84,7 @@ CLUSTER_NAME=""
 CLUSTER_NAME_OPT=0
 CLUSTER_LOCATION=""
 GCP_PROJECT=""
-# Values that "" clears: *_SET=1 when given (option or answer). GAR_SRC: option | answer | file
+# ClusterConfig settings that "" removes: *_SET=1 when given (option or answer). GAR_SRC: option | answer
 ECR_ROLE_ARN="" ECR_SET=0
 GAR_SA="" GAR_SET=0 GAR_SRC=""
 GAR_PROJECT=""
@@ -94,9 +95,8 @@ SKIP_CLOUD=0
 TIMEOUT=600
 YES=0
 DRY_RUN=0
-FORCE=0          # existing values file: run the checks again and update it
+VERBOSE=0        # helm commands that change the cluster run with --debug
 IGNORE_CHECKS=0  # continue when a blocking pre-flight check fails
-SETTING_OPTS=""  # options that change the values file or need the checks: --force only
 # Platform-specific options given on the command line, to reject them on another platform
 ECR_OPTS=""
 GAR_OPTS=""
@@ -116,10 +116,12 @@ EXISTING_CHART=""
 PLATFORM_SOURCE=""
 TMP_DIR=""
 VCHART=""          # local chart that reads and merges values files (helm template, no cluster access)
-OVR=()             # values set by this run: helm --set-json arguments
-VALUES_HASH=""     # hash of the clusterConfig values, set by the controller once it applied them
-AS_IS=0            # the values file exists and is applied as is (no --force)
-SUMMARY=()
+OVR=()             # tolerations set by this run: helm --set-json arguments, written to the values file
+WRITE_VALUES=0     # write the values file: tolerations given, accepted or generated again
+NAMESPACED=""      # security.namespaced for helm: true | false | "" (the values file or the chart default)
+# The ClusterConfig before this run (upgrades): the settings it has are kept unless an option changes them
+CC_EXISTS=0
+CUR_CLUSTER_NAME="" CUR_SCHED_MODE="" CUR_ROLE_ARN="" CUR_GAR_SA="" CUR_AKS_ID=""
 
 # ---------- output ----------
 if [[ -t 2 ]]; then
@@ -137,7 +139,7 @@ step() { printf '\n%s==> %s%s\n' "$C_B" "$*" "$C_0"; }
 done_step() {
   local m="$*"
   (( DRY_RUN )) && m="[dry-run] $m"
-  SUMMARY+=("$m"); ok "$m"
+  ok "$m"
 }
 
 # Never print the tenant API key
@@ -159,48 +161,48 @@ Usage:
   JELLY_API_KEY=<key> $0 --version <version> [options]   install / upgrade the Operator
   $0 --uninstall [options]                               disconnect the cluster from JellyCloud
 
-The installer checks the inputs and the cluster, writes the Helm values file, then runs:
+The installer checks the inputs and the cluster, then runs:
   helm upgrade --install $DEFAULT_RELEASE $SUPERVISOR_CHART --version <version> \\
-    --namespace $JELLY_NS --create-namespace -f <values file> --set apiKey=<key>
+    [-f <values file>] --set apiKey=<key> [--set env=<env>]
+and, once the Operator has created the ClusterConfig, sets the given settings in it.
 The JellyCloud Console (Add > Add Cluster) shows the command with your API key and the
-current version. The values file never holds the API key.
+current version.
 
-Values file:
-  -f, --values FILE         Helm values file (default: $VALUES_FILE). Use the same file with
-                            plain helm (CI, GitOps). A setting given as "" (or [] for a list) is
-                            removed from the ClusterConfig.
-                            No file yet: the installer runs all checks and writes it.
-                            File exists: it is applied as is, without the checks; options that
-                            change settings need --force.
-  --force                   with an existing values file: run all checks again and update the file
-                            (options override it; settings the file has are not asked again)
+Values file (Helm values, common.tolerations):
+  -f, --values FILE         Helm values file (default: $VALUES_FILE). The installer writes it
+                            when node taints keep the JellyCloud pods off and you accept the
+                            tolerations it suggests (or pass --toleration). Use the same file with
+                            plain helm (CI, GitOps). It never holds the API key.
+                            File exists: interactive runs ask whether to use it as is or to check
+                            the node taints and generate its tolerations again; -y uses it as is.
+  --toleration SPEC         let the JellyCloud pods run on nodes with this taint. Repeat it for
+                            several taints; they replace the tolerations of the values file
+                            ('' clears them). SPEC: KEY[=VALUE][:EFFECT[:SECONDS]], for example
+                              workload=database:NoSchedule    dedicated:NoExecute:3600
 
 Operator (Helm chart):
   --version VERSION         Supervisor chart version, for example 0.43.1 (required)
   --api-key KEY             tenant API key (required). Prefer env JELLY_API_KEY: command-line
                             arguments end up in the shell history. Asked (hidden) if missing.
-  --env NAME                JellyCloud environment (default: the values file, else prod)
-  --toleration SPEC         let the JellyCloud pods run on nodes with this taint. Repeat it for
-                            several taints; they replace the list in the values file ('' clears it).
-                            SPEC: KEY[=VALUE][:EFFECT[:SECONDS]], for example
-                              workload=database:NoSchedule    dedicated:NoExecute:3600
+
+ClusterConfig (set after helm; a setting not given keeps its current value, '' removes it):
+  --cluster-name NAME       cluster name in JellyCloud (default: the Operator's)
+  --scheduling-mode MODE    cluster-wide default: allowed | forbidden
 
 General options:
   --context NAME            kubectl context to use (default: current context). To use another
                             kubeconfig file, set KUBECONFIG.
   --platform NAME           eks (or aws) | gke (or gcp) | aks (or azure) | other
                             (default: detected from the nodes' providerID or labels)
-  --cluster-name NAME       cluster name in JellyCloud (default: the values file, else detected
-                            from the context)
   --cluster-location LOC    EKS region / GKE region or zone, for the cloud API calls (default: detected)
   --project ID              GKE: GCP project of the cluster (default: detected)
-  --timeout SECONDS         how long to wait for the Operator to become ready (default: $TIMEOUT)
+  --timeout SECONDS         how long to wait for helm, then for the ClusterConfig (default: $TIMEOUT)
   --skip-cloud-setup        ask nothing about the platform and make no cloud calls (GKE)
-  -y, --yes                 non-interactive: no questions, settings come from the options
-                            and the values file only
-  --dry-run                 run the checks and write the values file, but change nothing in the
-                            cluster or the cloud (no helm, no gcloud). A later run applies the file.
+  -y, --yes                 non-interactive: no questions, settings come from the options only
+  --dry-run                 run the checks and write the values file (when needed), but change
+                            nothing in the cluster or the cloud: the commands are only shown
   --ignore-checks           continue even if a blocking pre-flight check fails
+  -v, --verbose             run the helm commands with --debug (the API key is hidden in the output)
   -h, --help                show this help
 
 Access and policies:
@@ -208,19 +210,18 @@ Access and policies:
                             Always pass the COMPLETE list, omitted namespaces lose access.
   --seamless                switch a cluster in selective mode back to cluster-wide access
   --rbac-version VERSION    version of the namespaced-rbac chart (default: Supervisor version)
-  --scheduling-mode MODE    cluster-wide default: allowed | forbidden
 
 EKS: pull images from Amazon ECR
   JellyCloud nodes pull from ECR in every namespace as the service account jelly/jelly-node.
   By default they use the cluster's existing IAM roles.
   --ecr-role-arn ARN        a dedicated IAM role instead (IRSA). It must trust jelly/jelly-node and
                             allow ECR reads. '' goes back to the existing roles.
-                            Interactive runs ask for it when neither this nor the values file has it.
+                            Interactive runs ask for it when the ClusterConfig has none.
 
 GKE: pull images from Google Artifact Registry
   JellyCloud nodes pull as the service account jelly/jelly-node, through a GCP service account
-  (Workload Identity). Interactive runs ask for it when neither this nor the values file has it;
-  an empty answer skips the setup.
+  (Workload Identity). Interactive runs ask for it when the ClusterConfig has none; an empty
+  answer skips the setup.
   --gar-service-account SA  GCP service account, name or email. An existing one is bound to
                             jelly/jelly-node as is. A new name is created in the cluster's project
                             with roles/artifactregistry.reader (for example $GAR_DEFAULT_SA).
@@ -229,16 +230,15 @@ GKE: pull images from Google Artifact Registry
   --gar-project ID          project the new service account may read from (default: cluster project)
 
 AKS: clusters with several managed identities
-  By default JellyCloud nodes use the cluster's kubelet identity.
+  By default JellyCloud nodes use the cluster's kubelet identity (the Operator sets it).
   --aks-client-id GUID      client ID of a dedicated managed identity instead, for the whole cluster.
-                            '' removes the client ID from the ClusterConfig (the Operator fills in
-                            the kubelet identity only when it creates the ClusterConfig).
-                            Interactive runs ask for it when neither this nor the values file has it.
+                            '' removes the client ID from the ClusterConfig.
+                            Interactive runs ask for it on a new install.
 
 Exit codes:
   0 success                      4 prerequisites / pre-flight checks failed
   1 aborted or unexpected error  5 Operator install or configuration failed
-  2 invalid or missing input     6 the Operator did not become ready in time
+  2 invalid or missing input     6 no ClusterConfig in time
   3 cannot access the cluster    7 platform (cloud) setup failed
 
 Docs: $DOCS/configuration/cluster-setup
@@ -254,6 +254,11 @@ k() { kubectl --context "$CONTEXT" "$@"; }
 h() { helm --kube-context "$CONTEXT" "$@"; }
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
 lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+# A JSON string, or null for "" (a merge patch removes the field)
+json_or_null() {
+  if [[ -z $1 ]]; then printf 'null'; return 0; fi
+  printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
 
 # Split "a, b,c" into lines "a" "b" "c"
 split_list() { printf '%s' "$1" | tr ',' '\n' | while IFS= read -r x || [[ -n $x ]]; do x=$(trim "$x"); [[ -n $x ]] && printf '%s\n' "$x"; done; }
@@ -294,12 +299,42 @@ run() {
     k) shown="kubectl ${shown#k }" ;;
     h) shown="helm ${shown#h }" ;;
   esac
+  # --verbose: helm --debug. Its output has the values and the rendered Secret, so the key is hidden there.
+  local debug=0
+  if (( VERBOSE )) && [[ $1 == h ]]; then debug=1; set -- "$@" --debug; shown+=" --debug"; fi
   if (( DRY_RUN )); then
     printf '%s[dry-run]%s %s\n' "$C_Y" "$C_0" "$(mask "$shown")" >&2
     return 0
   fi
   printf '%s  + %s%s\n' "$C_D" "$(mask "$shown")" "$C_0" >&2
+  if (( debug )); then
+    "$@" 2>&1 | redact >&2
+    return "${PIPESTATUS[0]}"
+  fi
   "$@"
+}
+
+# Hide the API key in command output: the key as is and base64 encoded, and any apiKey / API_KEY value.
+# awk reads the key from a private file, to keep it out of the process list and the environment.
+redact() {
+  local f="$TMP_DIR/redact.txt"
+  if [[ ! -f $f ]]; then
+    ( umask 077; { printf '%s\n' "$API_KEY"; printf '%s' "$API_KEY" | base64 | tr -d '\n'; echo; } >"$f" )
+  fi
+  awk -v f="$f" '
+    BEGIN { getline k < f; getline b < f; close(f) }
+    function hide(line, s,   i) {
+      if (length(s) < 8) return line
+      while ((i = index(line, s)) > 0) line = substr(line, 1, i - 1) "****" substr(line, i + length(s))
+      return line
+    }
+    {
+      line = $0
+      if (match(line, /^[[:space:]]*"?(apiKey|API_KEY)"?:[[:space:]]*/) && RLENGTH < length(line)) {
+        line = substr(line, 1, RLENGTH) "****"
+      }
+      print hide(hide(line, k), b)
+    }'
 }
 
 # Apply a manifest file; in dry-run mode only print it
@@ -380,12 +415,6 @@ validate_options() {
   if [[ -n $NAMESPACES && $SEAMLESS == 1 ]]; then die "--namespaces and --seamless cannot be used together"; fi
 
   [[ -n $VALUES_FILE ]] || die "--values needs a file name"
-  # An existing values file is applied as is unless --force
-  if [[ -f $VALUES_FILE ]] && (( ! FORCE )); then
-    AS_IS=1
-    [[ -z $SETTING_OPTS ]] || die "$VALUES_FILE exists and is applied as is, so${SETTING_OPTS} cannot be used.
-    Rerun with --force to run all checks again and update $VALUES_FILE with these options."
-  fi
   (( TOL_SET )) && tolerations_json >/dev/null
 
   read_api_key
@@ -713,9 +742,9 @@ preflight_checks() {
   if (( NODES_TOTAL > 0 )) && [[ -n $BLOCKING_TAINTS ]] && (( NODES_FIT == 0 && ! YES && ! TOL_SET )) \
       && ! grep -q '^# T ' "$TMP_DIR/merged.txt"; then
     warn "Node taints keep the JellyCloud pods off: $BLOCKING_TAINTS"
-    if confirm "Let the JellyCloud pods tolerate these taints (common.tolerations)?"; then
+    if confirm "Let the JellyCloud pods tolerate these taints (common.tolerations in $VALUES_FILE)?"; then
       OVR+=(--set-json "common.tolerations=$(taints_json)")
-      TOL_SET=1
+      TOL_SET=1 WRITE_VALUES=1
       merge_values
       check_nodes
     fi
@@ -737,6 +766,19 @@ preflight_checks() {
     (( IGNORE_CHECKS )) || fail "$E_PREREQ" "Pre-flight checks failed (see above). Fix the problems or rerun with --ignore-checks."
     warn "Continuing because of --ignore-checks"
   fi
+}
+
+# On upgrade, keep the environment of the installed release unless --env or the values file
+# gives one: helm upgrade would otherwise reset it to the chart default.
+keep_release_values() {
+  local v
+  if [[ -n $ENV_NAME ]]; then ENV_SOURCE="--env"; return 0; fi
+  if rv_get "$TMP_DIR/file.txt" env >/dev/null; then ENV_SOURCE="values file"; return 0; fi
+  [[ -n $EXISTING_NS ]] || return 0
+  v=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' \
+    | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1 || true)
+  if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; ENV_SOURCE="kept from the installed release"; fi
+  return 0
 }
 
 find_existing_release() {
@@ -766,11 +808,10 @@ values_chart_init() {
   VCHART="$TMP_DIR/values-chart"
   mkdir -p "$VCHART/templates"
   printf 'apiVersion: v2\nname: jellycloud-values\nversion: 0.0.0\n' >"$VCHART/Chart.yaml"
-  # "# V <path> <json>" for each setting the values have, "# T key|operator|value|effect" for
-  # each toleration, "# H <json>" for the clusterConfig values the controller applies
+  # "# V <path> <json>" for each setting the values have, "# T key|operator|value|effect" for each toleration
   cat >"$VCHART/templates/read.yaml" <<'EOF'
 # values
-{{- range $p := list "apiKey" "env" "security.namespaced" "clusterConfig.global.clusterName" "clusterConfig.scheduling.mode" "clusterConfig.credentials.aws.roleARN" "clusterConfig.credentials.gcp.serviceAccount" "clusterConfig.credentials.azure.clientID" "common.tolerations" }}
+{{- range $p := list "apiKey" "env" "security.namespaced" "common.tolerations" }}
 {{- $cur := $.Values }}{{ $found := true }}
 {{- range $k := splitList "." $p }}
 {{- if and $found (kindIs "map" $cur) (hasKey $cur $k) }}{{ $cur = index $cur $k }}{{ else }}{{ $found = false }}{{ end }}
@@ -783,9 +824,6 @@ values_chart_init() {
 {{- if kindIs "map" $common }}{{ range (get $common "tolerations" | default list) }}
 # T {{ get . "key" }}|{{ get . "operator" }}|{{ get . "value" }}|{{ get . "effect" }}
 {{- end }}{{ end }}
-{{- with $.Values.clusterConfig }}
-# H {{ toJson . }}
-{{- end }}
 EOF
   printf '{{ toYaml .Values }}\n' >"$VCHART/templates/dump.yaml"
 }
@@ -813,59 +851,67 @@ rv_get() {
   printf '%s' "$json"
 }
 
-# A value this run sets: helm --set-json PATH=JSON. Callers pass validated values only.
-ovr_str() { OVR+=(--set-json "$1=\"$2\""); }
-
-# Values file, then this run's values on top
+# Values file, then this run's tolerations on top
 values_args() {
   [[ -f $VALUES_FILE ]] && printf '%s\n' -f "$VALUES_FILE"
   local a
   for a in ${OVR[@]+"${OVR[@]}"}; do printf '%s\n' "$a"; done
 }
 
-# Render the merged values (file + this run) into merged.txt and hash the clusterConfig values
+# Render the merged values (file + this run's tolerations) into merged.txt
 merge_values() {
   local -a args=()
-  local a json
+  local a
   while IFS= read -r a; do args+=("$a"); done < <(values_args)
   values_render read.yaml "$TMP_DIR/merged.txt" ${args[@]+"${args[@]}"}
-  VALUES_HASH=""
-  json=$(sed -n 's/^# H //p' "$TMP_DIR/merged.txt")
-  if [[ -n $json ]]; then
-    if have sha256sum; then VALUES_HASH=$(printf '%s' "$json" | sha256sum | cut -d' ' -f1)
-    else VALUES_HASH=$(printf '%s' "$json" | shasum -a 256 | cut -d' ' -f1); fi
-  fi
 }
 
+# An existing values file: use it as is, or check the node taints and generate its tolerations again
 read_values_file() {
   : >"$TMP_DIR/file.txt"
   if [[ -e $VALUES_FILE && ! -f $VALUES_FILE ]]; then fail "$E_INPUT" "$VALUES_FILE is not a file"; fi
   [[ -f $VALUES_FILE ]] || return 0
   values_render read.yaml "$TMP_DIR/file.txt" -f "$VALUES_FILE"
-  if (( AS_IS )); then
-    log "Values file $VALUES_FILE found: it is applied as is, without the checks."
-    log "To change settings or run the checks again, rerun with --force (and the options to change)."
-  else
-    log "Values file: $VALUES_FILE (options override it, then it is updated)"
-  fi
   if rv_get "$TMP_DIR/file.txt" apiKey >/dev/null; then
     warn "$VALUES_FILE contains apiKey. Keep the API key out of files (use JELLY_API_KEY); the installer's key is used."
   fi
+  local n
+  n=$(grep -c '^# T ' "$TMP_DIR/file.txt" || true)
+  if (( TOL_SET )); then
+    log "Values file $VALUES_FILE found: --toleration replaces its tolerations"
+    WRITE_VALUES=1
+    return 0
+  fi
+  log "Values file $VALUES_FILE found ($n tolerations)"
+  (( YES )) && { log "Using it as is (-y)"; return 0; }
+  echo "  1) Use it as is"
+  echo "  2) Check the node taints and generate its tolerations again"
+  local choice
+  ask_into choice "Number [1]: "
+  case $choice in
+    ""|1) log "Using $VALUES_FILE as is" ;;
+    2) OVR+=(--set-json "common.tolerations=[]"); WRITE_VALUES=1
+       log "The tolerations of $VALUES_FILE are generated again from the node taints" ;;
+    *) fail "$E_INPUT" "Invalid choice" ;;
+  esac
 }
 
-# The merged values must pass the chart itself (its values.schema.json) before anything changes
+# The values (file, tolerations and the helm --set values) must pass the chart itself
+# (its values.schema.json) before anything changes
 check_values_with_chart() {
   local -a args=()
   local a err
   while IFS= read -r a; do args+=("$a"); done < <(values_args)
-  if ! err=$(helm template "$RELEASE" "$CHART" --version "$VERSION" --namespace "$JELLY_NS" \
-      ${args[@]+"${args[@]}"} --set apiKey=placeholder 2>&1 >/dev/null); then
+  if ! err=$(helm template "$RELEASE" "$CHART" --version "$VERSION" --namespace "$HELM_NS" \
+      ${args[@]+"${args[@]}"} ${HELM_SETS[@]+"${HELM_SETS[@]}"} --set apiKey=placeholder 2>&1 >/dev/null); then
     fail "$E_INPUT" "The values do not pass the chart's checks:
 $(printf '%s\n' "$err" | grep -v '^[[:space:]]*$' | head -n 8 | sed 's/^/      /')"
   fi
 }
 
+# The values file: what it had, with the tolerations of this run
 write_values_file() {
+  (( WRITE_VALUES )) || return 0
   local -a args=()
   local a out="$TMP_DIR/values-out.yaml"
   while IFS= read -r a; do args+=("$a"); done < <(values_args)
@@ -880,12 +926,8 @@ write_values_file() {
   # A dry run writes the file too (review it, then apply it with a run without --dry-run)
   cp "$out" "$VALUES_FILE" || fail "$E_INPUT" "Cannot write $VALUES_FILE"
   ok "Values file written: $VALUES_FILE"
-  if (( DRY_RUN )); then
-    sed 's/^/    /' "$out" >&2
-    if [[ $PLATFORM == gke && -n $GAR_SRC ]]; then
-      warn "The GKE Artifact Registry setup was not run. Apply this file with --force to run it."
-    fi
-  fi
+  (( DRY_RUN )) && sed 's/^/    /' "$out" >&2
+  return 0
 }
 
 # KEY[=VALUE][:EFFECT[:SECONDS]] -> toleration as JSON
@@ -922,79 +964,58 @@ tolerations_json() {
 }
 
 # ---------- install ----------
-# The chart must take the values this installer writes (clusterConfig): newer than 0.43
+# The chart version must exist
 check_chart() {
   local out
-  if ! out=$(helm show values "$CHART" --version "$VERSION" 2>&1); then
+  if ! out=$(helm show chart "$CHART" --version "$VERSION" 2>&1); then
     fail "$E_PREREQ" "Cannot get the chart $CHART version $VERSION. Check the version (JellyCloud Console)
     and that this machine reaches registry-1.docker.io.
 $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 3 | sed 's/^/      /')"
   fi
-  [[ $out == *$'\n'clusterConfig:* || $out == clusterConfig:* ]] \
-    || fail "$E_PREREQ" "Supervisor $VERSION is too old for this installer (it does not take clusterConfig values).
-    Use the version shown in the JellyCloud Console."
+}
+
+# Helm values that do not go to the values file: the environment and the access mode
+HELM_SETS=()
+helm_sets() {
+  HELM_SETS=()
+  [[ -n $ENV_NAME ]] && HELM_SETS+=(--set "env=$ENV_NAME")
+  [[ -n $NAMESPACED ]] && HELM_SETS+=(--set-json "security.namespaced=$NAMESPACED")
+  return 0
 }
 
 install_supervisor() {
   step "Installing the JellyCloud Operator"
   # The API key goes in a private values file to keep it out of the process list and the values file
-  local key_file="$TMP_DIR/api-key.yaml" values=$VALUES_FILE
+  local key_file="$TMP_DIR/api-key.yaml"
   ( umask 077; printf 'apiKey: "%s"\n' "$(printf '%s' "$API_KEY" | sed 's/\\/\\\\/g; s/"/\\"/g')" >"$key_file" )
-  local -a args=(upgrade --install "$RELEASE" "$CHART" --version "$VERSION" --namespace "$HELM_NS"
-    --values "$values" --values "$key_file" --wait --timeout "${TIMEOUT}s")
-  [[ -n $EXISTING_NS ]] || args+=(--create-namespace)
+  local -a args=(upgrade --install "$RELEASE" "$CHART" --version "$VERSION" --namespace "$HELM_NS")
+  [[ -f $VALUES_FILE ]] && args+=(--values "$VALUES_FILE")
+  args+=(--values "$key_file" ${HELM_SETS[@]+"${HELM_SETS[@]}"} --wait --timeout "${TIMEOUT}s")
 
   run h "${args[@]}" || die "helm install failed. Check the output above; you can safely rerun the installer."
   rm -f "$key_file"
   done_step "Operator release '$RELEASE' installed in namespace '$HELM_NS' (version $VERSION)"
 }
 
-# Wait until the jelly namespace pods are ready and the ClusterConfig exists
-wait_operator_ready() {
+# helm --wait has returned: wait only for the ClusterConfig to patch. On a new install the controller
+# creates it once it starts.
+wait_cluster_config() {
   (( DRY_RUN )) && return 0
-  step "Waiting for the Operator to initialize (up to ${TIMEOUT}s)"
-  local deadline=$((SECONDS + TIMEOUT)) pods not_ready total last=""
-  while :; do
-    pods=$(k -n "$JELLY_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{" "}{.status.containerStatuses[*].ready}{"\n"}{end}' 2>/dev/null || true)
-    total=$(printf '%s\n' "$pods" | awk 'NF && $2 != "Succeeded"' | wc -l | tr -d ' ')
-    not_ready=$(printf '%s\n' "$pods" | awk 'NF && $2 != "Succeeded" && ($2 != "Running" || / false/ || NF < 3)' | wc -l | tr -d ' ')
-    if (( total > 0 && not_ready == 0 )) && k get "$CC_KIND" "$CC_NAME" >/dev/null 2>&1; then
-      done_step "Operator is running ($total pods ready in namespace '$JELLY_NS')"
-      break
-    fi
+  [[ -n $CC_PATCH ]] || return 0
+  k get "$CC_KIND" "$CC_NAME" >/dev/null 2>&1 && return 0
+  step "Waiting for the Operator to create the ClusterConfig (up to ${TIMEOUT}s)"
+  local deadline=$((SECONDS + TIMEOUT))
+  until k get "$CC_KIND" "$CC_NAME" >/dev/null 2>&1; do
     if (( SECONDS >= deadline )); then
-      warn "The Operator did not become ready in ${TIMEOUT}s. Current state:"
+      warn "No ClusterConfig after ${TIMEOUT}s. Pods in namespace '$JELLY_NS':"
       k -n "$JELLY_NS" get pods >&2 2>&1 || true
-      fail "$E_TIMEOUT" "Check the pods with:  kubectl -n $JELLY_NS describe pods
-    The installer is safe to rerun once the problem is fixed (or rerun with a larger --timeout)."
+      fail "$E_TIMEOUT" "The Operator is installed, but the ClusterConfig settings were not set.
+    Check the controller with:  kubectl -n $JELLY_NS logs deploy/jelly-controller
+    Then rerun the installer (or rerun with a larger --timeout)."
     fi
-    local now="pods ready: $((total - not_ready))/$total"
-    [[ $now != "$last" ]] && log "$now" && last=$now
     sleep 5
   done
-
-  # The controller applies the clusterConfig values and records their hash on the ClusterConfig,
-  # or the hash and the reason when the API server rejects them
-  [[ -n $VALUES_HASH ]] || return 0
-  local applied rejected
-  while :; do
-    applied=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath="{.metadata.annotations.$VALUES_HASH_ANNOTATION}" 2>/dev/null || true)
-    if [[ $applied == "$VALUES_HASH" ]]; then
-      done_step "ClusterConfig updated from the values file"
-      return 0
-    fi
-    rejected=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath="{.metadata.annotations.$VALUES_REJECTED_ANNOTATION}" 2>/dev/null || true)
-    if [[ $rejected == "$VALUES_HASH" ]]; then
-      fail "$E_INSTALL" "The ClusterConfig rejected the clusterConfig values in $VALUES_FILE:
-      $(k get "$CC_KIND" "$CC_NAME" -o jsonpath="{.metadata.annotations.$VALUES_ERROR_ANNOTATION}" 2>/dev/null || true)
-    Fix the values file and rerun the installer. The ClusterConfig was not changed."
-    fi
-    if (( SECONDS >= deadline )); then
-      fail "$E_TIMEOUT" "The controller did not apply the clusterConfig values in ${TIMEOUT}s. Check its log:
-      kubectl -n $JELLY_NS logs deploy/jelly-controller | grep -i 'cluster config values'"
-    fi
-    sleep 3
-  done
+  done_step "ClusterConfig created"
 }
 
 configure_selective_mode() {
@@ -1029,40 +1050,85 @@ configure_selective_mode() {
   done_step "Selective mode: JellyCloud manages only namespaces $NAMESPACES"
 }
 
-# ---------- settings ----------
-# Each setting comes from its option, else the values file, else an answer (interactive runs).
-# Only the settings of this run go into OVR; the values file keeps the others.
-resolve_settings() {
-  local f="$TMP_DIR/file.txt"
-  # JellyCloud cluster name: option, values file, detected from the context
-  if (( CLUSTER_NAME_OPT )) || ! rv_get "$f" clusterConfig.global.clusterName >/dev/null; then
-    [[ -z $CLUSTER_NAME ]] || ovr_str clusterConfig.global.clusterName "$CLUSTER_NAME"
-  fi
-  [[ -z $ENV_NAME ]] || ovr_str env "$ENV_NAME"
-  [[ -z $SCHED_MODE ]] || ovr_str clusterConfig.scheduling.mode "$SCHED_MODE"
-  (( TOL_SET )) && OVR+=(--set-json "common.tolerations=$(tolerations_json)")
-  if [[ -n $NAMESPACES ]]; then OVR+=(--set-json security.namespaced=true)
-  elif (( SEAMLESS )); then OVR+=(--set-json security.namespaced=false); fi
+# ---------- ClusterConfig ----------
+# The ClusterConfig before this run. A new install has none yet: the Operator creates it with its defaults.
+read_cluster_config() {
+  local out
+  out=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath='{.spec.global.clusterName}{"|"}{.spec.scheduling.mode}{"|"}{.spec.credentials.aws.roleARN}{"|"}{.spec.credentials.gcp.serviceAccount}{"|"}{.spec.credentials.azure.clientID}' 2>/dev/null) || return 0
+  CC_EXISTS=1
+  IFS='|' read -r CUR_CLUSTER_NAME CUR_SCHED_MODE CUR_ROLE_ARN CUR_GAR_SA CUR_AKS_ID <<<"$out"
+}
 
+# One merge patch with the settings given (option or answer); "" removes a field. Nothing else is
+# set: the Operator's defaults stay unless a setting was asked for.
+CC_PATCH=""
+CC_CHANGES=()
+cluster_config_patch() {
+  local global="" sched="" creds="" c=""
+  CC_CHANGES=()
+  if (( CLUSTER_NAME_OPT )); then
+    global="\"clusterName\":$(json_or_null "$CLUSTER_NAME")"; CC_CHANGES+=("cluster name: $CLUSTER_NAME")
+  fi
+  if [[ -n $SCHED_MODE ]]; then
+    sched="\"mode\":$(json_or_null "$SCHED_MODE")"; CC_CHANGES+=("scheduling mode: $SCHED_MODE")
+  fi
+  if (( ECR_SET )); then
+    creds+="${creds:+,}\"aws\":{\"roleARN\":$(json_or_null "$ECR_ROLE_ARN")}"
+    CC_CHANGES+=("ECR role: ${ECR_ROLE_ARN:-removed (the existing IAM roles)}")
+  fi
+  if (( GAR_SET )); then
+    creds+="${creds:+,}\"gcp\":{\"serviceAccount\":$(json_or_null "$GAR_SA")}"
+    CC_CHANGES+=("GCP service account: ${GAR_SA:-removed}")
+  fi
+  if (( AKS_SET )); then
+    creds+="${creds:+,}\"azure\":{\"clientID\":$(json_or_null "$AKS_CLIENT_ID")}"
+    CC_CHANGES+=("Azure client ID: ${AKS_CLIENT_ID:-removed}")
+  fi
+  [[ -n $global ]] && c+="${c:+,}\"global\":{$global}"
+  [[ -n $sched ]] && c+="${c:+,}\"scheduling\":{$sched}"
+  [[ -n $creds ]] && c+="${c:+,}\"credentials\":{$creds}"
+  CC_PATCH=""
+  [[ -n $c ]] && CC_PATCH="{\"spec\":{$c}}"
+  return 0
+}
+
+configure_cluster_config() {
+  [[ -n $CC_PATCH ]] || return 0
+  step "Updating the ClusterConfig"
+  run k patch "$CC_KIND" "$CC_NAME" --type merge -p "$CC_PATCH" >/dev/null \
+    || fail "$E_INSTALL" "The ClusterConfig was not updated (see the error above). The Operator is installed:
+    fix the setting and rerun the installer."
+  local c
+  for c in "${CC_CHANGES[@]}"; do done_step "ClusterConfig $c"; done
+}
+
+# ---------- settings ----------
+# Asked in interactive runs when neither an option nor the ClusterConfig has them
+resolve_settings() {
   case $PLATFORM in
     eks) resolve_eks ;;
     gke) resolve_gke ;;
     aks) resolve_aks ;;
   esac
-  (( ECR_SET )) && ovr_str clusterConfig.credentials.aws.roleARN "$ECR_ROLE_ARN"
-  (( GAR_SET )) && ovr_str clusterConfig.credentials.gcp.serviceAccount "$GAR_SA"
-  (( AKS_SET )) && ovr_str clusterConfig.credentials.azure.clientID "$AKS_CLIENT_ID"
+  if (( TOL_SET )); then OVR+=(--set-json "common.tolerations=$(tolerations_json)"); WRITE_VALUES=1; fi
+  if [[ -n $NAMESPACES ]]; then NAMESPACED=true
+  elif (( SEAMLESS )); then NAMESPACED=false; fi
+  helm_sets
+  cluster_config_patch
   merge_values
 }
 
 # ---------- EKS: Amazon ECR ----------
 # vnode creates the image pull secrets for ECR images itself, in every namespace: it calls
 # ecr:GetAuthorizationToken with the AWS credentials of the jelly/jelly-node service account.
-# With a dedicated IAM role (clusterConfig.credentials.aws.roleARN), the controller annotates
+# With a dedicated IAM role (ClusterConfig spec.credentials.aws.roleARN), the controller annotates
 # jelly-node with it (IRSA) and restarts the JellyCloud node pods. The installer makes no IAM calls.
 resolve_eks() {
   (( ECR_SET )) && return 0
-  rv_get "$TMP_DIR/file.txt" clusterConfig.credentials.aws.roleARN >/dev/null && return 0
+  if [[ -n $CUR_ROLE_ARN ]]; then
+    log "Amazon ECR: keeping the dedicated IAM role $CUR_ROLE_ARN (--ecr-role-arn changes it)"
+    return 0
+  fi
   if (( YES || SKIP_CLOUD )); then
     log "Amazon ECR: JellyCloud nodes use the existing IAM roles (pass --ecr-role-arn for a dedicated role)"
     return 0
@@ -1072,17 +1138,20 @@ resolve_eks() {
   echo "They use the cluster's existing IAM roles, or a dedicated IAM role that trusts"
   echo "system:serviceaccount:$JELLY_NS:$NODE_KSA and allows ECR reads (AmazonEC2ContainerRegistryReadOnly)."
   ask_into ECR_ROLE_ARN "Dedicated IAM role ARN (empty: use the existing roles): "
+  [[ -n $ECR_ROLE_ARN ]] || { log "Amazon ECR: JellyCloud nodes use the existing IAM roles"; return 0; }
   check_value "IAM role ARN" "$ECR_ROLE_ARN" "$ROLE_ARN_RE" "expected arn:aws:iam::<account>:role/<name>"
   ECR_SET=1
 }
 
 # ---------- AKS: managed identities ----------
-# The controller sets clusterConfig.credentials.azure.clientID to the kubelet identity when it
-# creates the ClusterConfig, unless the values have the key. A dedicated managed identity
-# replaces it for the whole cluster; '' removes it.
+# The Operator sets spec.credentials.azure.clientID to the kubelet identity when it creates the
+# ClusterConfig. A dedicated managed identity replaces it for the whole cluster; '' removes it.
 resolve_aks() {
   (( AKS_SET )) && return 0
-  rv_get "$TMP_DIR/file.txt" clusterConfig.credentials.azure.clientID >/dev/null && return 0
+  if [[ -n $CUR_AKS_ID ]]; then
+    log "Azure: keeping the managed identity $CUR_AKS_ID (--aks-client-id changes it)"
+    return 0
+  fi
   if (( YES || SKIP_CLOUD )); then
     log "Azure: JellyCloud nodes use the kubelet identity (pass --aks-client-id for a dedicated identity)"
     return 0
@@ -1097,17 +1166,16 @@ resolve_aks() {
 }
 
 # ---------- GKE: Artifact Registry ----------
-# The service account comes from the option, the values file or an answer (empty: skip).
-# GAR_OLD is the one the cluster uses now, whose binding may need removing.
+# The service account comes from the option or an answer (empty: skip); the ClusterConfig keeps
+# the one it has. GAR_OLD is the one the cluster uses now, whose binding may need removing.
 GAR_OLD=""
 resolve_gke() {
-  local v
+  GAR_OLD=$CUR_GAR_SA
   if (( GAR_SET )); then
     :
-  elif v=$(rv_get "$TMP_DIR/file.txt" clusterConfig.credentials.gcp.serviceAccount); then
-    GAR_SA=$v GAR_SRC=file
-    [[ -z $GAR_SA || $GAR_SA =~ $GCP_SA_EMAIL_RE ]] \
-      || fail "$E_INPUT" "Invalid clusterConfig.credentials.gcp.serviceAccount '$GAR_SA' in $VALUES_FILE (a service account email)"
+  elif [[ -n $CUR_GAR_SA ]]; then
+    log "Artifact Registry: keeping the service account $CUR_GAR_SA (--gar-service-account changes it)"
+    return 0
   elif (( YES || SKIP_CLOUD )); then
     log "Artifact Registry: skipped (pass --gar-service-account to configure it)"
     return 0
@@ -1122,19 +1190,17 @@ resolve_gke() {
     GAR_SET=1 GAR_SRC=answer
   fi
   if [[ -n $GAR_SA && $GAR_SA != *@* ]]; then GAR_SA="${GAR_SA}@${GCP_PROJECT}.iam.gserviceaccount.com"; fi
-  GAR_OLD=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath='{.spec.credentials.gcp.serviceAccount}' 2>/dev/null || true)
-  # A service account given now needs gcloud; one from the values file is only checked when gcloud is there
-  if (( ! SKIP_CLOUD )) && [[ $GAR_SRC != file ]] && [[ -n $GAR_SA || -n $GAR_OLD ]] && ! have gcloud; then
+  if (( ! SKIP_CLOUD )) && [[ -n $GAR_SA || -n $GAR_OLD ]] && ! have gcloud; then
     fail "$E_PREREQ" "gcloud is needed for the Artifact Registry setup: https://cloud.google.com/sdk/docs/install"
   fi
   return 0
 }
 
-# Same steps as the manual setup in the docs, run before helm:
+# Same steps as the manual setup in the docs, run after helm:
 #   1. create the GCP service account        (new service account only)
 #   2. grant roles/artifactregistry.reader   (new service account only)
 #   3. bind it to jelly/jelly-node with roles/iam.workloadIdentityUser
-#   4. register it in the ClusterConfig: the values file (clusterConfig.credentials.gcp.serviceAccount)
+#   4. register it in the ClusterConfig (spec.credentials.gcp.serviceAccount): configure_cluster_config
 # A replaced or removed service account keeps its roles; its binding to jelly/jelly-node is removed on request.
 setup_gke_gar() {
   [[ -n $GAR_SRC ]] || return 0
@@ -1164,10 +1230,7 @@ setup_gke_gar() {
   member="serviceAccount:${pool}[${JELLY_NS}/${NODE_KSA}]"
 
   (( changed )) && remove_old_gar_binding "$member"
-  if [[ -z $GAR_SA ]]; then
-    done_step "Artifact Registry: service account removed from the ClusterConfig"
-    return 0
-  fi
+  [[ -n $GAR_SA ]] || return 0
 
   email=$GAR_SA
   sa_project=${email#*@}; sa_project=${sa_project%%.*}
@@ -1240,36 +1303,33 @@ uninstall() {
 }
 
 # ---------- main ----------
-# An option that changes the values file or feeds the checks (needs --force with an existing file)
-setting_opt() { [[ " $SETTING_OPTS " == *" $1 "* ]] || SETTING_OPTS+=" $1"; }
-
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --api-key) need_arg "$@"; API_KEY=$2; shift 2 ;;
       --version) need_arg "$@"; VERSION=$2; shift 2 ;;
       -f|--values) need_arg "$@"; VALUES_FILE=$2; shift 2 ;;
-      --toleration) need_value "$@"; TOL_SPECS+=("$2"); TOL_SET=1; setting_opt "$1"; shift 2 ;;
-      --env) need_arg "$@"; ENV_NAME=$2; setting_opt "$1"; shift 2 ;;
+      --toleration) need_value "$@"; TOL_SPECS+=("$2"); TOL_SET=1; shift 2 ;;
+      --env) need_arg "$@"; ENV_NAME=$2; shift 2 ;;
       --context) need_arg "$@"; CONTEXT=$2; shift 2 ;;
-      --platform) need_arg "$@"; PLATFORM=$(lc "$2"); PLATFORM_SOURCE="--platform"; setting_opt "$1"; shift 2 ;;
-      --cluster-name) need_arg "$@"; CLUSTER_NAME=$2; CLUSTER_NAME_OPT=1; setting_opt "$1"; shift 2 ;;
-      --cluster-location) need_arg "$@"; CLUSTER_LOCATION=$2; setting_opt "$1"; shift 2 ;;
-      --project) need_arg "$@"; GCP_PROJECT=$2; setting_opt "$1"; shift 2 ;;
-      --namespaces) need_arg "$@"; NAMESPACES=$2; setting_opt "$1"; shift 2 ;;
-      --seamless) SEAMLESS=1; setting_opt "$1"; shift ;;
+      --platform) need_arg "$@"; PLATFORM=$(lc "$2"); PLATFORM_SOURCE="--platform"; shift 2 ;;
+      --cluster-name) need_arg "$@"; CLUSTER_NAME=$2; CLUSTER_NAME_OPT=1; shift 2 ;;
+      --cluster-location) need_arg "$@"; CLUSTER_LOCATION=$2; shift 2 ;;
+      --project) need_arg "$@"; GCP_PROJECT=$2; shift 2 ;;
+      --namespaces) need_arg "$@"; NAMESPACES=$2; shift 2 ;;
+      --seamless) SEAMLESS=1; shift ;;
       --rbac-version) need_arg "$@"; RBAC_VERSION=$2; shift 2 ;;
-      --scheduling-mode) need_arg "$@"; SCHED_MODE=$2; setting_opt "$1"; shift 2 ;;
-      --ecr-role-arn) need_value "$@"; ECR_ROLE_ARN=$2; ECR_SET=1; ECR_OPTS+=" $1"; setting_opt "$1"; shift 2 ;;
-      --gar-service-account) need_value "$@"; GAR_SA=$2; GAR_SET=1; GAR_SRC=option; GAR_OPTS+=" $1"; setting_opt "$1"; shift 2 ;;
-      --gar-project) need_arg "$@"; GAR_PROJECT=$2; GAR_OPTS+=" $1"; setting_opt "$1"; shift 2 ;;
-      --aks-client-id) need_value "$@"; AKS_CLIENT_ID=$2; AKS_SET=1; AKS_OPTS+=" $1"; setting_opt "$1"; shift 2 ;;
-      --skip-cloud-setup) SKIP_CLOUD=1; setting_opt "$1"; shift ;;
+      --scheduling-mode) need_arg "$@"; SCHED_MODE=$2; shift 2 ;;
+      --ecr-role-arn) need_value "$@"; ECR_ROLE_ARN=$2; ECR_SET=1; ECR_OPTS+=" $1"; shift 2 ;;
+      --gar-service-account) need_value "$@"; GAR_SA=$2; GAR_SET=1; GAR_SRC=option; GAR_OPTS+=" $1"; shift 2 ;;
+      --gar-project) need_arg "$@"; GAR_PROJECT=$2; GAR_OPTS+=" $1"; shift 2 ;;
+      --aks-client-id) need_value "$@"; AKS_CLIENT_ID=$2; AKS_SET=1; AKS_OPTS+=" $1"; shift 2 ;;
+      --skip-cloud-setup) SKIP_CLOUD=1; shift ;;
       --timeout) need_arg "$@"; TIMEOUT=$2; shift 2 ;;
       --uninstall) ACTION=uninstall; shift ;;
       -y|--yes) YES=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
-      --force) FORCE=1; shift ;;
+      -v|--verbose) VERBOSE=1; shift ;;
       --ignore-checks) IGNORE_CHECKS=1; shift ;;
       -h|--help) usage; exit 0 ;;
       --helm-command) die "--helm-command was removed. Pass the values instead:
@@ -1301,62 +1361,50 @@ main() {
 
   EXIT_CODE=$E_PREREQ
   check_chart
+
+  # 1. Platform, the options that depend on it, and the settings still missing
   EXIT_CODE=$E_INPUT
+  [[ -n $PLATFORM ]] || detect_platform
+  detect_cluster_identity
+  require_gke_identity
+  check_value "cluster name" "$CLUSTER_NAME" "$NAME_RE" "pass a valid --cluster-name"
+  check_unsupported_modes
+  validate_platform_options
+
+  # Existing installation: reuse its namespace, environment and selective mode.
+  # A new install goes to the namespace of the context (default: default).
+  find_existing_release "$RELEASE"
+  if [[ -n $EXISTING_NS ]]; then
+    HELM_NS=$EXISTING_NS
+  else
+    HELM_NS=$(kubectl config view --context "$CONTEXT" --minify -o jsonpath='{..namespace}' 2>/dev/null || true)
+    HELM_NS=${HELM_NS:-default}
+  fi
   values_chart_init
   read_values_file
-
-  # Platform, and the options that depend on it (not needed for a values file applied as is)
-  if (( ! AS_IS )); then
-    [[ -n $PLATFORM ]] || detect_platform
-    detect_cluster_identity
-    require_gke_identity
-    check_value "cluster name" "$CLUSTER_NAME" "$NAME_RE" "pass a valid --cluster-name"
-    check_unsupported_modes
-    validate_platform_options
-  fi
-
-  # Existing installation: reuse its namespace and selective mode. New installs go to the jelly namespace.
-  find_existing_release "$RELEASE"
-  HELM_NS=${EXISTING_NS:-$JELLY_NS}
-  if [[ -z $NAMESPACES && $SEAMLESS == 0 ]]; then
-    local namespaced
-    namespaced=$(rv_get "$TMP_DIR/file.txt" security.namespaced || true)
-    if [[ -z $namespaced && -n $EXISTING_NS ]] && h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null \
-        | tr -d '\n ' | grep -q '"namespaced":true'; then
-      namespaced=true
-    fi
-    if [[ $namespaced == true ]] && (( AS_IS )) && [[ $(rv_get "$TMP_DIR/file.txt" security.namespaced || true) != true ]]; then
-      fail "$E_INPUT" "The cluster runs in selective mode, but $VALUES_FILE does not have security.namespaced: true.
-    Applying it would switch the cluster to cluster-wide access. Add security.namespaced: true to the file,
-    or rerun with --force (and --namespaces or --seamless)."
-    fi
-    if [[ $namespaced == true ]]; then
-      NAMESPACES=$(h get values "$RBAC_RELEASE" -n "$JELLY_NS" -o json 2>/dev/null \
-        | tr -d '\n ' | sed -n 's/.*"namespaces":\[\([^]]*\)\].*/\1/p' | tr -d '"' || true)
-      local opt="--namespaces"
-      (( AS_IS )) && opt="--force --namespaces"
-      [[ -n $NAMESPACES ]] || die "The cluster runs in selective mode. Pass the namespaces with $opt (or --seamless)."
-      log "The cluster runs in selective mode, keeping access to: $NAMESPACES"
-    fi
+  keep_release_values
+  if [[ -z $NAMESPACES && $SEAMLESS == 0 && -n $EXISTING_NS ]] \
+      && [[ $(rv_get "$TMP_DIR/file.txt" security.namespaced || true) != false ]] \
+      && h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' | grep -q '"namespaced":true'; then
+    NAMESPACES=$(h get values "$RBAC_RELEASE" -n "$JELLY_NS" -o json 2>/dev/null \
+      | tr -d '\n ' | sed -n 's/.*"namespaces":\[\([^]]*\)\].*/\1/p' | tr -d '"' || true)
+    [[ -n $NAMESPACES ]] || die "The cluster runs in selective mode. Pass the namespaces with --namespaces (or --seamless)."
+    log "The cluster runs in selective mode, keeping access to: $NAMESPACES"
   fi
   [[ -z $NAMESPACES ]] || check_namespaces_exist "--namespaces" "$NAMESPACES"
+  read_cluster_config
+  resolve_settings
 
-  # Every setting: option, values file, answer, then the pre-flight checks. A values file applied
-  # as is skips both. The values must pass the chart's checks either way.
-  if (( AS_IS )); then
-    merge_values
-  else
-    resolve_settings
-    EXIT_CODE=$E_PREREQ
-    preflight_checks
-  fi
+  # 2. Pre-flight checks, with the tolerations for the node taints
+  EXIT_CODE=$E_PREREQ
+  preflight_checks
   EXIT_CODE=$E_INPUT
   check_values_with_chart
 
-  local m="$TMP_DIR/merged.txt" v
+  local v c
   step "Summary"
   log "Context:       $CONTEXT"
-  (( AS_IS )) || log "Platform:      $PLATFORM ($PLATFORM_SOURCE)${CLUSTER_NAME:+, cluster $CLUSTER_NAME}${CLUSTER_LOCATION:+, $CLUSTER_LOCATION}${GCP_PROJECT:+, project $GCP_PROJECT}"
+  log "Platform:      $PLATFORM ($PLATFORM_SOURCE)${CLUSTER_NAME:+, cluster $CLUSTER_NAME}${CLUSTER_LOCATION:+, $CLUSTER_LOCATION}${GCP_PROJECT:+, project $GCP_PROJECT}"
   log "Kubernetes:    $K8S_VERSION"
   log "Release:       $RELEASE in namespace $HELM_NS ($CHART $VERSION)"
   if [[ -n $EXISTING_NS ]]; then
@@ -1364,66 +1412,43 @@ main() {
   else
     log "Action:        install"
   fi
-  if (( AS_IS )); then log "Values file:   $VALUES_FILE (as is)"
-  elif [[ -f $VALUES_FILE ]]; then log "Values file:   $VALUES_FILE (updated)"
-  else log "Values file:   $VALUES_FILE (new)"; fi
-  v=$(rv_get "$m" env || true); log "Environment:   ${v:-prod}"
   if [[ -n $NAMESPACES ]]; then log "Access mode:   selective ($NAMESPACES)"; else log "Access mode:   seamless (all namespaces)"; fi
-  v=$(grep -c '^# T ' "$m" || true); (( v == 0 )) || log "Tolerations:   $v"
-  summary_setting "Cluster name:  " clusterConfig.global.clusterName "removed"
-  summary_setting "Scheduling:    " clusterConfig.scheduling.mode "removed (default)"
-  case $PLATFORM in
-    "") # values file applied as is: every credential it has
-      summary_setting "ECR role:      " clusterConfig.credentials.aws.roleARN "removed"
-      summary_setting "GAR account:   " clusterConfig.credentials.gcp.serviceAccount "removed"
-      summary_setting "AKS identity:  " clusterConfig.credentials.azure.clientID "removed" ;;
-    eks) summary_setting "ECR role:      " clusterConfig.credentials.aws.roleARN "none, the existing IAM roles" ;;
-    gke) summary_setting "GAR account:   " clusterConfig.credentials.gcp.serviceAccount "none"
-         [[ -n $GAR_OLD && $GAR_OLD != "$GAR_SA" && -n $GAR_SRC ]] && log "               (replaces $GAR_OLD)" ;;
-    aks) summary_setting "AKS identity:  " clusterConfig.credentials.azure.clientID "removed" ;;
-  esac
-  if (( DRY_RUN && AS_IS )); then warn "Dry run: nothing will be changed"
-  elif (( DRY_RUN )); then warn "Dry run: only the values file is written, the cluster is not changed"; fi
+  v=$(grep -c '^# T ' "$TMP_DIR/merged.txt" || true)
+  if (( WRITE_VALUES )); then log "Values file:   $VALUES_FILE (written: $v tolerations)"
+  elif [[ -f $VALUES_FILE ]]; then log "Values file:   $VALUES_FILE (as is: $v tolerations)"
+  else log "Values file:   none (no tolerations needed)"; fi
+  [[ $PLATFORM == gke && -n $GAR_OLD && $GAR_OLD != "$GAR_SA" && -n $GAR_SRC ]] && log "               (replaces $GAR_OLD)"
+  (( DRY_RUN )) && warn "Dry run: only the values file is written (when needed), the cluster and the cloud are not changed"
   confirm "Continue?" || fail "$E_ABORT" "Aborted"
 
-  # Cloud calls first (GKE), then the values file, then helm
-  if (( ! AS_IS )); then
-    EXIT_CODE=$E_CLOUD
-    [[ $PLATFORM == gke ]] && setup_gke_gar
-    EXIT_CODE=$E_INPUT
-    write_values_file
-  fi
+  write_values_file
 
+  # 3. helm --wait, then the ClusterConfig to patch
   EXIT_CODE=$E_INSTALL
   install_supervisor
-  wait_operator_ready
+  wait_cluster_config
   configure_selective_mode
 
+  # 4. Platform setup (GKE), then the ClusterConfig settings
+  EXIT_CODE=$E_CLOUD
+  if [[ $PLATFORM == gke ]]; then
+    if (( DRY_RUN )) && [[ -n $GAR_SRC ]]; then log "Dry run: the GKE Artifact Registry setup is not run"
+    else setup_gke_gar; fi
+  fi
+  EXIT_CODE=$E_INSTALL
+  configure_cluster_config
+
   step "Done"
-  local s
-  for s in ${SUMMARY[@]+"${SUMMARY[@]}"}; do ok "$s"; done
-  if (( ! DRY_RUN )); then
-    echo
-    k get nodes 2>/dev/null || true
+  if (( DRY_RUN )); then
+    ok "Dry run complete: nothing was changed in the cluster or the cloud"
+    return 0
   fi
   cat <<EOF
+The cluster is connected to JellyCloud. Next, connect instances or Node Pools in the JellyCloud
+Console, then deploy your workloads as usual.
 
-JellyCloud virtual nodes appear in 'kubectl get nodes' once instances or Node Pools
-are connected in the Console. Deploy your workloads as usual.
-
-  Watch the Operator:   kubectl --context $CONTEXT -n $JELLY_NS get pods
-  Next runs:            rerun with --values $VALUES_FILE to apply it as is (or use it with helm);
-                        add --force to run the checks again and change settings
-  Policies:             $DOCS/configuration/workload-policies
-  Disconnect:           rerun this installer with --uninstall
+  Docs: $DOCS
 EOF
-}
-
-# summary_setting LABEL PATH TEXT-FOR-EMPTY: show a clusterConfig value of the merged values
-summary_setting() {
-  local v
-  v=$(rv_get "$TMP_DIR/merged.txt" "$2") || return 0
-  log "$1${v:-$3}"
 }
 
 main "$@"

@@ -9,7 +9,23 @@ JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/in
 
 The JellyCloud Console (**Add > Add Cluster**) shows the command with your API key and the current version.
 
-The installer runs helm with your settings, waits for the Operator, and then sets the cluster settings in
+## API key
+
+The installer needs the tenant API key, shown in the Console under **Add > Add Cluster**. It takes it from:
+
+1. `JELLY_API_KEY`, as in the command above;
+2. `--api-key KEY` (not recommended: command-line arguments end up in the shell history);
+3. a prompt. When neither is set, an interactive run asks for the key and you paste it. The input is hidden:
+
+```bash
+bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
+```
+
+A non-interactive run (`-y`, or no terminal) does not ask. It stops with exit code 2 until `JELLY_API_KEY`
+is set. The installer never prints the key, never writes it to the values file, and keeps it out of the
+process list: it passes the key to `helm` through a temporary private file.
+
+The installer runs helm with your settings, waits for it to finish, and then sets the cluster settings in
 the `ClusterConfig` resource that the Operator creates. A Helm values file, `jellycloud-values.yaml` in
 the current directory, holds the tolerations for node taints, when the cluster needs them. The same file
 works with plain `helm`, for example in CI or GitOps. See [Values file](#values-file).
@@ -18,7 +34,7 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
 
 1. **Checks the inputs and defines the platform.**
    - It connects to the cluster: the current `kubectl` context, or the one given with `--context`.
-   - It checks the API key (`JELLY_API_KEY`, `--api-key` or a hidden prompt), `--version` (required) and the
+   - It checks the API key (`JELLY_API_KEY`, `--api-key`, or asks for it, see [API key](#api-key)), `--version` (required) and the
      other options, and that the chart version exists.
    - It detects the platform from the nodes, unless `--platform` is given:
      - first their `providerID`: `aws://` is EKS, `gce://` is GKE, `azure://` is AKS, Oracle (`ocid1.…`) is `other`;
@@ -50,7 +66,7 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
      environment (`env`) unless `--env` or the values file gives one.
    - A cluster that runs in selective mode **stays in selective mode**.
 
-   Then it waits until all pods in the `jelly` namespace are ready and the Operator has created the
+   When helm has finished and there are settings to set, it waits until the Operator has created the
    `ClusterConfig` with its defaults. With `--namespaces` it also installs the `namespaced-rbac` chart.
 4. **Updates the `ClusterConfig`** with the settings given as options or answers: cluster name, scheduling
    mode, ECR role, GCP service account, Azure client ID. On GKE it first sets up Artifact Registry access
@@ -194,9 +210,10 @@ unless `--ignore-checks` is given.
 
 ## Examples
 
-The examples below assume `export JELLY_API_KEY='<api-key>'`.
+The examples below assume `export JELLY_API_KEY='<api-key>'`, except the first one.
 
-Interactive. The installer asks for the API key if it is not set, and for the optional steps:
+Interactive. Without `JELLY_API_KEY`, the installer asks for the API key (hidden input), then for the
+optional steps:
 
 ```bash
 ./install.sh --version 0.44.0
@@ -270,7 +287,7 @@ Options marked *clearable* accept `''`: it removes the setting from the `Cluster
 | Option | Description |
 |---|---|
 | `--version V` | **Required.** Supervisor chart version, as shown in the Console |
-| `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY` or the prompt, because arguments end up in the shell history. |
+| `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY`, or let an interactive run ask for it (hidden input), because arguments end up in the shell history. See [API key](#api-key). |
 | `-f`, `--values FILE` | Values file with the tolerations (default: `jellycloud-values.yaml`). Written when tolerations are needed. If it exists, interactive runs ask whether to use it as is or to generate its tolerations again. |
 | `--env NAME` | JellyCloud environment (default: the values file, else the installed release, else `prod`) |
 | `--toleration SPEC` | Toleration for the Operator pods, repeatable. See [Taints](#taints). |
@@ -287,7 +304,7 @@ Options marked *clearable* accept `''`: it removes the setting from the `Cluster
 | `--gar-project ID` | GKE: project a new service account gets read access to (default: the cluster project) |
 | `--aks-client-id GUID` | AKS, clearable: dedicated managed identity for the whole cluster (default: the kubelet identity) |
 | `--skip-cloud-setup` | Ask nothing about the platform and make no cloud calls |
-| `--timeout S` | Readiness timeout in seconds (default: 600) |
+| `--timeout S` | How long to wait for helm, then for the `ClusterConfig`, in seconds (default: 600) |
 | `-y`, `--yes` | Non-interactive. Settings come from the options only; an existing values file is used as is. |
 | `--dry-run` | Run the checks and write the values file (when needed), but change nothing in the cluster or the cloud: the helm and kubectl commands are only shown. |
 | `--ignore-checks` | Continue even if a blocking pre-flight check fails |
@@ -311,7 +328,7 @@ run before anything is changed.
 | 3 | Cannot access the cluster (context, credentials, network) |
 | 4 | Prerequisites or pre-flight checks failed (tools, chart version, Kubernetes version, permissions, node taints, unsupported platform) |
 | 5 | The Operator install or configuration failed (Helm, selective mode, `ClusterConfig` update) |
-| 6 | The Operator did not become ready, or did not create the `ClusterConfig`, within `--timeout` |
+| 6 | The Operator did not create the `ClusterConfig` within `--timeout` |
 | 7 | The platform setup failed (Artifact Registry) |
 
 ## Permissions
