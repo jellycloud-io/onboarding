@@ -9,104 +9,95 @@ JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/in
 
 The JellyCloud Console (**Add > Add Cluster**) shows the command with your API key and the current version.
 
-The first run writes every setting to a Helm values file, `jellycloud-values.yaml` in the current
-directory. Later runs apply that file as is; `--force` runs all checks again and updates it. The same file
+The installer runs helm with your settings, waits for the Operator, and then sets the cluster settings in
+the `ClusterConfig` resource that the Operator creates. A Helm values file, `jellycloud-values.yaml` in
+the current directory, holds the tolerations for node taints, when the cluster needs them. The same file
 works with plain `helm`, for example in CI or GitOps. See [Values file](#values-file).
 
 ## What it does
 
-**If the values file already exists** and `--force` is not given, the installer applies it as is. It says so,
-connects to the cluster, checks the chart version and the file against the chart's schema, shows a summary,
-and runs steps 9 and 10 below. It does not detect the platform, ask questions, run the pre-flight checks or
-make cloud calls, and it does not change the file. Options that change settings (`--env`, `--namespaces`,
-`--ecr-role-arn` and the like) are refused without `--force`.
+1. **Checks the inputs and defines the platform.**
+   - It connects to the cluster: the current `kubectl` context, or the one given with `--context`.
+   - It checks the API key (`JELLY_API_KEY`, `--api-key` or a hidden prompt), `--version` (required) and the
+     other options, and that the chart version exists.
+   - It detects the platform from the nodes, unless `--platform` is given:
+     - first their `providerID`: `aws://` is EKS, `gce://` is GKE, `azure://` is AKS, Oracle (`ocid1.…`) is `other`;
+     - then their labels: `eks.amazonaws.com/…`, `cloud.google.com/gke-…`, `kubernetes.azure.com/…`.
 
-**Otherwise** (no values file yet, or `--force`) it runs every step:
-
-1. **Connects to the cluster.** It uses the current `kubectl` context, or the one given with `--context`.
-2. **Checks every input before changing anything.** It reads the values file (`--values`, default
-   `jellycloud-values.yaml`) if it exists. Then it checks the API key (`JELLY_API_KEY`, `--api-key` or a hidden
-   prompt), `--version` (required) and the other options. It also checks that the chart version exists and
-   accepts the installer's values.
-3. **Detects the platform** from the nodes, unless `--platform` is given:
-   - first their `providerID`: `aws://` is EKS, `gce://` is GKE, `azure://` is AKS, Oracle (`ocid1.…`) is `other`;
-   - then their labels: `eks.amazonaws.com/…`, `cloud.google.com/gke-…`, `kubernetes.azure.com/…`.
-
-   If neither matches, the installer asks. In non-interactive mode it stops: pass `--platform`.
-   On GKE it needs the project, location and cluster name. They are read from a `gke_<project>_<location>_<name>`
-   context. If the context was renamed, the installer asks for them, or in non-interactive mode stops:
-   pass `--project`, `--cluster-location` and `--cluster-name`.
-4. **Resolves each setting** in this order: its option, then the values file, then a question (interactive
-   runs only). A setting the values file already has is not asked again.
-5. **Runs pre-flight checks:**
+     If neither matches, the installer asks. In non-interactive mode it stops: pass `--platform`.
+     On GKE it needs the project, location and cluster name. They are read from a `gke_<project>_<location>_<name>`
+     context. If the context was renamed, the installer asks for them, or in non-interactive mode stops:
+     pass `--project`, `--cluster-location` and `--cluster-name`.
+   - It asks for the platform settings that are missing (interactive runs only): the ECR role, the GCP
+     service account or the Azure managed identity. A setting the `ClusterConfig` already has is kept and
+     not asked again.
+2. **Checks the node taints and writes the values file when needed.** If the values file exists, an
+   interactive run asks whether to use it as is or to check the node taints and generate its tolerations
+   again; `-y` uses it as is. Then the pre-flight checks:
    - Kubernetes 1.33 or newer.
    - Cluster-admin permissions.
    - A node with 2 vCPUs and 4 GB of memory that the Operator pods can run on. A node is skipped if it has a
      `NoSchedule` or `NoExecute` taint they do not tolerate. If every node has such a taint, an interactive run
-     offers to tolerate it (see [Taints](#taints)).
+     offers to tolerate it, and writes the tolerations to the values file (see [Taints](#taints)).
    - The cluster is not **GKE Autopilot** or **EKS Auto Mode**. Neither is supported, because they do not
      allow external node providers.
-   - The merged values pass the chart's own schema (`helm template`, no cluster changes).
-6. **Shows a summary** and asks for confirmation.
-7. **Makes the GKE cloud calls** for Artifact Registry, if any (see [GKE: Artifact Registry](#gke-artifact-registry)).
-8. **Writes the values file.**
-9. **Installs the Operator** with `helm upgrade --install … -f <values file> --wait`:
-   - New installs go to the `jelly` namespace (`--namespace jelly --create-namespace`).
-   - If the release already exists, the installer upgrades it **in its current namespace**.
+   - The values pass the chart's own schema (`helm template`, no cluster changes).
+
+   It shows a summary and asks for confirmation.
+3. **Installs the Operator** with `helm upgrade --install … [-f <values file>] --wait`:
+   - New installs go to the namespace of the `kubectl` context (`default` if it has none).
+   - If the release already exists, the installer upgrades it **in its current namespace**, and keeps its
+     environment (`env`) unless `--env` or the values file gives one.
    - A cluster that runs in selective mode **stays in selective mode**.
 
-   Then it waits until all pods in the `jelly` namespace are ready. If the values have `clusterConfig`
-   settings, it also waits until the Operator has applied them to the `ClusterConfig`.
-10. **Configures selective mode** with `--namespaces`: `security.namespaced: true` plus the `namespaced-rbac`
-    chart. If the new list drops a namespace, the installer warns and asks for confirmation first.
+   Then it waits until all pods in the `jelly` namespace are ready and the Operator has created the
+   `ClusterConfig` with its defaults. With `--namespaces` it also installs the `namespaced-rbac` chart.
+4. **Updates the `ClusterConfig`** with the settings given as options or answers: cluster name, scheduling
+   mode, ECR role, GCP service account, Azure client ID. On GKE it first sets up Artifact Registry access
+   (see [GKE: Artifact Registry](#gke-artifact-registry)). Settings that were not given keep their current
+   values, so changes made in the Console or with `kubectl` stay. The installer adds no defaults of its own.
 
 The steps follow [Cluster Setup](https://docs.jellycloud.io/configuration/cluster-setup).
 
 ## Values file
 
-The installer never stores the API key in the file. It passes the key to `helm` through a temporary private
-file. A run updates only the settings it was given and keeps everything else in the file. Comments are not
-kept.
+The values file holds only what Helm needs beyond the API key: the tolerations of the JellyCloud pods
+(`common.tolerations`). The installer writes it when you accept the tolerations it suggests, or pass
+`--toleration`. When it changes the tolerations of an existing file, it keeps the other keys of the file.
+It never stores the API key in the file: it passes the key to `helm` through a temporary private file.
+Comments are not kept.
 
 ```yaml
-env: stage
 common:
   tolerations:
   - key: dedicated
     operator: Equal
     value: db
     effect: NoSchedule
-clusterConfig:              # applied by the Operator to the ClusterConfig resource
-  global:
-    clusterName: prod-1
-  scheduling:
-    mode: forbidden
-  credentials:
-    aws:
-      roleARN: arn:aws:iam::123456789012:role/jelly-ecr
 ```
-
-`clusterConfig` follows the `spec` of the `ClusterConfig` resource
-(`kubectl get clusterconfig cluster-config -o yaml`). The Operator applies it whenever it changes:
-
-| In `clusterConfig` | Effect on the `ClusterConfig` |
-|---|---|
-| Key missing | The field is left as it is (Console or `kubectl` changes stay). |
-| A value | The field is set. |
-| `""` or `[]` | The field is removed. |
-
-When the Operator creates the `ClusterConfig`, it fills in the cluster name and, on AKS, the kubelet
-identity, but only for keys that `clusterConfig` leaves out. A key in the values file, even `""`, wins.
-
-The Operator applies the values only when they change. If you change a field in the Console later, your
-change stays until the values change again.
 
 To use the file without the installer:
 
 ```bash
 helm upgrade --install jellycloud oci://registry-1.docker.io/jellycloud/supervisor --version <version> \
-  --namespace jelly --create-namespace -f jellycloud-values.yaml --set apiKey=<key>
+  --namespace <namespace> -f jellycloud-values.yaml --set apiKey=<key>
 ```
+
+## ClusterConfig settings
+
+The installer sets these fields of the `ClusterConfig` (`kubectl get clusterconfig cluster-config -o yaml`)
+after helm, with one `kubectl patch`:
+
+| Option | Field |
+|---|---|
+| `--cluster-name` | `spec.global.clusterName` |
+| `--scheduling-mode` | `spec.scheduling.mode` |
+| `--ecr-role-arn` | `spec.credentials.aws.roleARN` |
+| `--gar-service-account` | `spec.credentials.gcp.serviceAccount` |
+| `--aks-client-id` | `spec.credentials.azure.clientID` |
+
+An option not given leaves its field as it is. `''` removes the field. When the Operator creates the
+`ClusterConfig`, it fills in the cluster name and, on AKS, the kubelet identity.
 
 ## Platform setup
 
@@ -131,21 +122,16 @@ Terraform. It needs:
 - a trust policy for `system:serviceaccount:jelly:jelly-node` through the cluster's IAM OIDC provider;
 - the `AmazonEC2ContainerRegistryReadOnly` policy, or equivalent ECR read access.
 
-The role goes in the values file. The Operator annotates `jelly/jelly-node` with it and restarts the
-JellyCloud node pods:
-
-```yaml
-clusterConfig:
-  credentials:
-    aws:
-      roleARN: arn:aws:iam::<account>:role/<role>
-```
+The installer sets the role in the `ClusterConfig` (`spec.credentials.aws.roleARN`). The Operator annotates
+`jelly/jelly-node` with it and restarts the JellyCloud node pods. When the `ClusterConfig` already has a role,
+the installer keeps it and does not ask.
 
 ### GKE: Artifact Registry
 
 JellyCloud nodes pull from Artifact Registry as the Kubernetes service account `jelly/jelly-node`, through a
-GCP service account (Workload Identity). Pass it with `--gar-service-account` (name or email), put it in the
-values file, or enter it when the installer asks. An empty answer, or `-y` without it, skips this setup.
+GCP service account (Workload Identity). Pass it with `--gar-service-account` (name or email), or enter it
+when the installer asks. An empty answer, or `-y` without it, skips this setup. When the `ClusterConfig`
+already has a service account, the installer keeps it and does not ask.
 
 The installer checks whether the service account exists:
 
@@ -155,18 +141,11 @@ The installer checks whether the service account exists:
 | **New name** | Creates it in the cluster's project and grants it `roles/artifactregistry.reader` on the project (or on `--gar-project`). |
 
 In both cases it then binds the service account to `jelly/jelly-node` (`roles/iam.workloadIdentityUser`
-for `<project>.svc.id.goog[jelly/jelly-node]`), and writes it to the values file:
+for `<project>.svc.id.goog[jelly/jelly-node]`), and sets it in the `ClusterConfig`
+(`spec.credentials.gcp.serviceAccount`).
 
-```yaml
-clusterConfig:
-  credentials:
-    gcp:
-      serviceAccount: <name>@<project>.iam.gserviceaccount.com
-```
-
-The installer makes these calls before `helm`. A service account from another project must already exist.
-Workload Identity must be enabled on the cluster. If the service account comes from the values file and
-`gcloud` is not installed, the installer skips the binding check.
+The installer makes these calls after `helm`, before it updates the `ClusterConfig`. A service account from
+another project must already exist. Workload Identity must be enabled on the cluster.
 
 **Changing or removing it.** Pass another service account, or `--gar-service-account ''` to remove it. The
 previous service account keeps its roles, because it may be used elsewhere. Its binding to `jelly/jelly-node`
@@ -175,17 +154,9 @@ is no longer needed: an interactive run offers to remove it, and `-y` prints the
 ### AKS: managed identities
 
 By default JellyCloud nodes use the cluster's kubelet identity: the Operator sets it in the `ClusterConfig`
-when it creates it, unless the values file has `clusterConfig.credentials.azure.clientID`. To use a dedicated
-managed identity for the whole cluster, pass `--aks-client-id <guid>`, or enter it when the installer asks.
-An empty answer leaves the key out of the values file. `--aks-client-id ''` removes the client ID from the
-`ClusterConfig`; the Operator does not fill in the kubelet identity again.
-
-```yaml
-clusterConfig:
-  credentials:
-    azure:
-      clientID: "<client-id>"
-```
+(`spec.credentials.azure.clientID`) when it creates it. To use a dedicated managed identity for the whole
+cluster, pass `--aks-client-id <guid>`, or enter it when the installer asks on a new install. An empty answer
+keeps the kubelet identity. `--aks-client-id ''` removes the client ID from the `ClusterConfig`.
 
 The Client ID is shown in the Azure Portal under **Managed Identities > (identity) > Overview**. Do not use
 the Object (principal) ID.
@@ -216,9 +187,10 @@ file. Pass them with `--toleration KEY[=VALUE][:EFFECT[:SECONDS]]`, once per tai
 | `dedicated:NoExecute:3600` | `key: dedicated`, `operator: Exists`, `effect: NoExecute`, `tolerationSeconds: 3600` |
 | `''` | No tolerations (clears the list) |
 
-`--toleration` options replace the whole list in the values file. For other forms, edit the file. If every
-node has a `NoSchedule` or `NoExecute` taint that the pods do not tolerate, an interactive run lists the
-taints and offers to tolerate them. A `-y` run stops (exit code 4) unless `--ignore-checks` is given.
+`--toleration` options replace the whole list in the values file, and the installer writes the file. For
+other forms, edit the file. If every node has a `NoSchedule` or `NoExecute` taint that the pods do not
+tolerate, an interactive run lists the taints and offers to tolerate them. A `-y` run stops (exit code 4)
+unless `--ignore-checks` is given.
 
 ## Examples
 
@@ -230,22 +202,22 @@ Interactive. The installer asks for the API key if it is not set, and for the op
 ./install.sh --version 0.44.0
 ```
 
-Headless (IaC or CI): no questions, the settings come from the options and the values file:
+Headless (IaC or CI): no questions, the settings come from the options (and the values file, if it exists):
 
 ```bash
 ./install.sh -y --version 0.44.0 --context my-cluster --values clusters/my-cluster.yaml
 ```
 
-Upgrade with the existing values file, as is:
+Upgrade, with the existing values file as is and the `ClusterConfig` settings kept:
 
 ```bash
 ./install.sh -y --version 0.45.0
 ```
 
-Change a setting in an existing values file (runs all checks again and updates the file):
+Change a setting of the `ClusterConfig`:
 
 ```bash
-./install.sh --version 0.44.0 --force --scheduling-mode allowed
+./install.sh --version 0.44.0 --scheduling-mode allowed
 ```
 
 Selective mode, with JellyCloud scheduling only workloads that opt in:
@@ -278,7 +250,7 @@ AKS with a dedicated managed identity:
 ./install.sh --version 0.44.0 --aks-client-id 00000000-0000-0000-0000-000000000000
 ```
 
-Write the values file without changing the cluster, review it, then apply it:
+See the commands without changing the cluster (the values file is written, when needed), then run them:
 
 ```bash
 ./install.sh --version 0.44.0 --dry-run
@@ -293,19 +265,18 @@ Disconnect the cluster:
 
 ## Options
 
-Options that take a value marked *clearable* accept `''`: it removes the setting from the `ClusterConfig`.
+Options marked *clearable* accept `''`: it removes the setting from the `ClusterConfig`.
 
 | Option | Description |
 |---|---|
 | `--version V` | **Required.** Supervisor chart version, as shown in the Console |
 | `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY` or the prompt, because arguments end up in the shell history. |
-| `-f`, `--values FILE` | Values file (default: `jellycloud-values.yaml`). Written by the first run, then applied as is. |
-| `--force` | With an existing values file: run all checks again and update the file with the options given |
-| `--env NAME` | JellyCloud environment (default: the values file, else `prod`) |
+| `-f`, `--values FILE` | Values file with the tolerations (default: `jellycloud-values.yaml`). Written when tolerations are needed. If it exists, interactive runs ask whether to use it as is or to generate its tolerations again. |
+| `--env NAME` | JellyCloud environment (default: the values file, else the installed release, else `prod`) |
 | `--toleration SPEC` | Toleration for the Operator pods, repeatable. See [Taints](#taints). |
 | `--context NAME` | kubectl context (default: current). For another kubeconfig file, set `KUBECONFIG`. |
 | `--platform eks\|gke\|aks\|other` | Skip detection. `aws`, `gcp` and `azure` are accepted for `eks`, `gke` and `aks`. |
-| `--cluster-name NAME` | Cluster name in JellyCloud and, on EKS and GKE, the cloud cluster name. Default: the values file, else detected from the context name. |
+| `--cluster-name NAME` | Cluster name in JellyCloud (set in the `ClusterConfig`) and, on EKS and GKE, the cloud cluster name. Default: the Operator's name; for the cloud calls, detected from the context name. |
 | `--cluster-location`, `--project` | Cloud identity of the cluster, used for the EKS and GKE steps. Detected from the context name when possible. Required on GKE when the context was renamed. |
 | `--namespaces A,B` | Selective mode. Always pass the **complete** list. |
 | `--seamless` | Switch from selective mode back to cluster-wide access |
@@ -317,9 +288,10 @@ Options that take a value marked *clearable* accept `''`: it removes the setting
 | `--aks-client-id GUID` | AKS, clearable: dedicated managed identity for the whole cluster (default: the kubelet identity) |
 | `--skip-cloud-setup` | Ask nothing about the platform and make no cloud calls |
 | `--timeout S` | Readiness timeout in seconds (default: 600) |
-| `-y`, `--yes` | Non-interactive. Settings come from the options and the values file only. |
-| `--dry-run` | Run the checks and write the values file, but change nothing in the cluster or the cloud. A later run without `--dry-run` applies the file as is. |
+| `-y`, `--yes` | Non-interactive. Settings come from the options only; an existing values file is used as is. |
+| `--dry-run` | Run the checks and write the values file (when needed), but change nothing in the cluster or the cloud: the helm and kubectl commands are only shown. |
 | `--ignore-checks` | Continue even if a blocking pre-flight check fails |
+| `-v`, `--verbose` | Run the helm commands (install, upgrade, uninstall) with `--debug`. The API key is hidden in their output. |
 | `--uninstall` | `helm uninstall` the Operator and the `namespaced-rbac` release |
 
 The EKS option (`--ecr-role-arn`), the GKE options (`--gar-*`, `--project`) and the AKS option
@@ -327,8 +299,8 @@ The EKS option (`--ecr-role-arn`), the GKE options (`--gar-*`, `--project`) and 
 
 ## Headless mode and exit codes
 
-With `-y`, the installer asks nothing. Optional steps run only when the options or the values file have
-them, and a missing required value stops it with exit code 2. All checks that need no change to the cluster
+With `-y`, the installer asks nothing. Optional steps run only when the options have them, and a missing
+required value stops it with exit code 2. All checks that need no change to the cluster
 run before anything is changed.
 
 | Code | Meaning |
@@ -338,8 +310,8 @@ run before anything is changed.
 | 2 | Invalid or missing input, including values that do not pass the chart's schema |
 | 3 | Cannot access the cluster (context, credentials, network) |
 | 4 | Prerequisites or pre-flight checks failed (tools, chart version, Kubernetes version, permissions, node taints, unsupported platform) |
-| 5 | The Operator install or configuration failed (Helm, selective mode) |
-| 6 | The Operator did not become ready, or did not apply the `clusterConfig` values, within `--timeout` |
+| 5 | The Operator install or configuration failed (Helm, selective mode, `ClusterConfig` update) |
+| 6 | The Operator did not become ready, or did not create the `ClusterConfig`, within `--timeout` |
 | 7 | The platform setup failed (Artifact Registry) |
 
 ## Permissions
