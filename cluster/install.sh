@@ -1447,7 +1447,7 @@ main() {
 The cluster is connected to JellyCloud. Next, connect instances or Node Pools in the JellyCloud
 Console, then deploy your workloads as usual.
 
-  Docs: $DOCS
+  Docs: $DOCS/configuration/cluster-setup
 EOF
 }
 
