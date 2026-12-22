@@ -117,7 +117,7 @@ cc_ready() {
   IFS='|' read -r gen obs st < <(k get "$CC" -o 'jsonpath={.metadata.generation}{"|"}{.status.conditions[?(@.type=="Ready")].observedGeneration}{"|"}{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
   if [[ -n $gen && $gen == "$obs" ]]; then printf '%s' "$st"; else printf 'not observed'; fi
 }
-release_field() { h list -A --filter '^jellycloud$' -o json 2>/dev/null | sed -n "s/.*\"$1\":\"\\{0,1\\}\\([^\",]*\\).*/\\1/p" | head -n 1; }
+release_field() { h list -A --all --filter '^jellycloud$' -o json 2>/dev/null | sed -n "s/.*\"$1\":\"\\{0,1\\}\\([^\",]*\\).*/\\1/p" | head -n 1; }
 release_ns() { release_field namespace; }
 checksum() {
   [[ -f $1 ]] || return 0

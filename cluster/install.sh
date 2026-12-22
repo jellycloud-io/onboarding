@@ -110,7 +110,7 @@ K8S_VERSION=""
 K8S_MINOR=0
 SERVER_URL=""
 AUTH_CMD=""
-EXISTING_NS=""
+EXISTING_NS="" EXISTING_STATUS=""
 EXISTING_CHART=""
 PLATFORM_SOURCE=""
 TMP_DIR=""
@@ -195,7 +195,8 @@ General options:
   --cluster-location LOC    EKS region / GKE region or zone, for the cloud API calls (default: detected)
   --project ID              GKE: GCP project of the cluster (default: detected)
   --timeout SECONDS         how long to wait for helm, then for the ClusterConfig (default: $TIMEOUT)
-  --skip-cloud-setup        ask nothing about the platform and make no cloud calls (GKE)
+  --skip-cloud-setup        ask nothing about the platform and make no cloud calls (EKS role check,
+                            GKE setup)
   -y, --yes                 non-interactive: no questions, settings come from the options only
   --dry-run                 run the checks and write the values file (when needed), but change
                             nothing in the cluster or the cloud: the commands are only shown
@@ -212,8 +213,9 @@ Access and policies:
 EKS: pull images from Amazon ECR
   JellyCloud nodes pull from ECR in every namespace as the service account jelly/jelly-node.
   By default they use the cluster's existing IAM roles.
-  --ecr-role-arn ARN        a dedicated IAM role instead (IRSA). It must trust jelly/jelly-node and
-                            allow ECR reads. '' goes back to the existing roles.
+  --ecr-role-arn ARN        an existing IAM role instead (IRSA). It must trust jelly/jelly-node and
+                            allow ECR reads; the installer checks that it exists. '' goes back to
+                            the existing roles.
                             Interactive runs ask for it when the ClusterConfig has none.
 
 GKE: pull images from Google Artifact Registry
@@ -779,11 +781,32 @@ keep_release_values() {
   return 0
 }
 
+# --all: also a release in a pending state. Plain helm list hides it, for example while the Supervisor
+# upgrades its own release, and the installer would take an upgrade for a new install.
 find_existing_release() {
   local name=$1 out
-  out=$(h list -A --filter "^${name}\$" -o json 2>/dev/null || true)
+  out=$(h list -A --all --filter "^${name}\$" -o json 2>/dev/null || true)
   EXISTING_NS=$(printf '%s' "$out" | sed -n 's/.*"namespace":"\([^"]*\)".*/\1/p' | head -n 1)
   EXISTING_CHART=$(printf '%s' "$out" | sed -n 's/.*"chart":"\([^"]*\)".*/\1/p' | head -n 1)
+  EXISTING_STATUS=$(printf '%s' "$out" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p' | head -n 1)
+  # Uninstalled with --keep-history: not installed
+  if [[ $EXISTING_STATUS == uninstalled ]]; then EXISTING_NS="" EXISTING_CHART="" EXISTING_STATUS=""; fi
+  return 0
+}
+
+# The Supervisor upgrades its own release to the version of its environment: wait until that is done,
+# or helm refuses the upgrade (another operation is in progress) and the values read now would be stale.
+wait_release_settled() {
+  [[ $EXISTING_STATUS == pending-* ]] || return 0
+  log "The release $RELEASE is being changed ($EXISTING_STATUS), probably by the Supervisor: waiting (up to ${TIMEOUT}s)"
+  local deadline=$((SECONDS + TIMEOUT))
+  while [[ $EXISTING_STATUS == pending-* ]]; do
+    (( SECONDS < deadline )) || fail "$E_TIMEOUT" "The release $RELEASE is still $EXISTING_STATUS after ${TIMEOUT}s.
+    Check it with:  helm --kube-context $CONTEXT history $RELEASE -n $EXISTING_NS"
+    sleep 5
+    find_existing_release "$RELEASE"
+  done
+  ok "Release $RELEASE: $EXISTING_STATUS"
 }
 
 # Namespaces that need to exist before we touch them
@@ -981,6 +1004,28 @@ helm_sets() {
   return 0
 }
 
+# After a helm failure: the last lines of the newest Supervisor pod's log (its install job runs in the
+# jelly namespace), or, when it never started (no node with room for it, for example), its state and
+# its last event.
+show_supervisor_pod() {
+  local pod logs state event
+  pod=$(k -n "$JELLY_NS" get pods -l app.kubernetes.io/name=jelly-supervisor \
+    --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n 1 || true)
+  [[ -n $pod ]] || { warn "No Supervisor pod in namespace '$JELLY_NS'"; return 0; }
+  logs=$(k -n "$JELLY_NS" logs "$pod" --tail=5 2>/dev/null | redact || true)
+  if [[ -n $logs ]]; then
+    warn "Last lines of the Supervisor log ($JELLY_NS/${pod#pod/}):"
+    printf '%s\n' "$logs" | sed 's/^/    /' >&2
+    return 0
+  fi
+  state=$(k -n "$JELLY_NS" get "$pod" -o jsonpath='{.status.phase}{" "}{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)
+  state=${state% }
+  event=$(k -n "$JELLY_NS" get events --field-selector "involvedObject.name=${pod#pod/}" \
+    --sort-by=.lastTimestamp -o jsonpath='{range .items[-1:]}{.reason}{": "}{.message}{end}' 2>/dev/null || true)
+  warn "The Supervisor pod $JELLY_NS/${pod#pod/} has no log yet. State: ${state:-unknown}${event:+
+    Last event: $event}"
+}
+
 install_supervisor() {
   step "Installing the JellyCloud Operator"
   # The API key goes in a private values file to keep it out of the process list and the values file
@@ -990,7 +1035,10 @@ install_supervisor() {
   [[ -f $VALUES_FILE ]] && args+=(--values "$VALUES_FILE")
   args+=(--values "$key_file" ${HELM_SETS[@]+"${HELM_SETS[@]}"} --wait --timeout "${TIMEOUT}s")
 
-  run h "${args[@]}" || die "helm install failed. Check the output above; you can safely rerun the installer."
+  if ! run h "${args[@]}"; then
+    show_supervisor_pod
+    die "helm install failed. Check the output above; you can safely rerun the installer."
+  fi
   rm -f "$key_file"
   done_step "Operator release '$RELEASE' installed in namespace '$HELM_NS' (version $VERSION)"
 }
@@ -1119,9 +1167,14 @@ resolve_settings() {
 # vnode creates the image pull secrets for ECR images itself, in every namespace: it calls
 # ecr:GetAuthorizationToken with the AWS credentials of the jelly/jelly-node service account.
 # With a dedicated IAM role (ClusterConfig spec.credentials.aws.roleARN), the controller annotates
-# jelly-node with it (IRSA) and restarts the JellyCloud node pods. The installer makes no IAM calls.
+# jelly-node with it (IRSA) and restarts the JellyCloud node pods. The role must already exist: the
+# installer only reads it (aws iam get-role), it creates and changes nothing in IAM.
 resolve_eks() {
-  (( ECR_SET )) && return 0
+  if (( ECR_SET )); then
+    [[ -z $ECR_ROLE_ARN ]] && return 0
+    check_ecr_role || fail "$E_INPUT" "IAM role $ECR_ROLE_ARN not found. Create it first, or pass another role (--ecr-role-arn)."
+    return 0
+  fi
   if [[ -n $CUR_ROLE_ARN ]]; then
     log "Amazon ECR: keeping the dedicated IAM role $CUR_ROLE_ARN (--ecr-role-arn changes it)"
     return 0
@@ -1134,10 +1187,52 @@ resolve_eks() {
   echo "JellyCloud nodes pull private images from Amazon ECR as the service account $JELLY_NS/$NODE_KSA."
   echo "They use the cluster's existing IAM roles, or a dedicated IAM role that trusts"
   echo "system:serviceaccount:$JELLY_NS:$NODE_KSA and allows ECR reads (AmazonEC2ContainerRegistryReadOnly)."
-  ask_into ECR_ROLE_ARN "Dedicated IAM role ARN (empty: use the existing roles): "
-  [[ -n $ECR_ROLE_ARN ]] || { log "Amazon ECR: JellyCloud nodes use the existing IAM roles"; return 0; }
-  check_value "IAM role ARN" "$ECR_ROLE_ARN" "$ROLE_ARN_RE" "expected arn:aws:iam::<account>:role/<name>"
+  while :; do
+    ask_into ECR_ROLE_ARN "Dedicated IAM role ARN (empty: use the existing roles): "
+    [[ -n $ECR_ROLE_ARN ]] || { log "Amazon ECR: JellyCloud nodes use the existing IAM roles"; return 0; }
+    if [[ ! $ECR_ROLE_ARN =~ $ROLE_ARN_RE ]]; then
+      warn "Invalid IAM role ARN '$ECR_ROLE_ARN' (expected arn:aws:iam::<account>:role/<name>)"
+      continue
+    fi
+    check_ecr_role && break
+    warn "IAM role $ECR_ROLE_ARN not found. Enter an existing role, or leave it empty."
+  done
   ECR_SET=1
+}
+
+# Read-only checks of the role (aws iam get-role). Returns 1 only when the role does not exist.
+# Skipped without the aws CLI, with --skip-cloud-setup, or when the AWS login is for another account.
+# The trust policy must allow system:serviceaccount:jelly:jelly-node through this cluster's OIDC provider.
+check_ecr_role() {
+  local account=${ECR_ROLE_ARN#*:iam::} name=${ECR_ROLE_ARN##*/} me out issuer
+  account=${account%%:*}
+  if (( SKIP_CLOUD )); then log "Amazon ECR: the role is not checked (--skip-cloud-setup)"; return 0; fi
+  if ! have aws; then warn "aws CLI not found: the role $ECR_ROLE_ARN is not checked"; return 0; fi
+  me=$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true)
+  if [[ $me != "$account" ]]; then
+    warn "The role $ECR_ROLE_ARN is not checked: your AWS login is ${me:+for account $me, }not for account $account"
+    return 0
+  fi
+  if ! out=$(aws iam get-role --role-name "$name" --query Role.AssumeRolePolicyDocument --output json 2>&1); then
+    [[ $out == *NoSuchEntity* ]] && return 1
+    warn "Could not check the role $ECR_ROLE_ARN: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 1)"
+    return 0
+  fi
+  case $out in
+    *"system:serviceaccount:$JELLY_NS:$NODE_KSA"*|*"system:serviceaccount:$JELLY_NS:*"*|*"system:serviceaccount:*"*) ;;
+    *) warn "The trust policy of $name does not allow system:serviceaccount:$JELLY_NS:$NODE_KSA:
+    JellyCloud nodes cannot use the role until it does. See $DOCS/supported-platforms" ;;
+  esac
+  if [[ -n $CLUSTER_NAME && -n $CLUSTER_LOCATION ]]; then
+    issuer=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$CLUSTER_LOCATION" \
+      --query cluster.identity.oidc.issuer --output text 2>/dev/null || true)
+    issuer=${issuer#https://}
+    if [[ $issuer == oidc.* && $out != *"$issuer"* ]]; then
+      warn "The trust policy of $name does not trust this cluster's OIDC provider ($issuer)"
+    fi
+  fi
+  ok "Amazon ECR: role $name found"
+  return 0
 }
 
 # ---------- AKS: managed identities ----------
@@ -1193,57 +1288,80 @@ resolve_gke() {
   return 0
 }
 
-# Same steps as the manual setup in the docs, run after helm:
-#   1. create the GCP service account        (new service account only)
-#   2. grant roles/artifactregistry.reader   (new service account only)
-#   3. bind it to jelly/jelly-node with roles/iam.workloadIdentityUser
-#   4. register it in the ClusterConfig (spec.credentials.gcp.serviceAccount): configure_cluster_config
-# A replaced or removed service account keeps its roles; its binding to jelly/jelly-node is removed on request.
-setup_gke_gar() {
-  [[ -n $GAR_SRC ]] || return 0
-  local changed=0
-  [[ -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ]] && changed=1
-  [[ -n $GAR_SA || $changed == 1 ]] || return 0
-  if (( SKIP_CLOUD )); then
-    log "Artifact Registry: no cloud calls (--skip-cloud-setup), the Workload Identity binding is not checked"
-    return 0
-  fi
-  if ! have gcloud; then
-    warn "gcloud not found: the Workload Identity binding of ${GAR_SA:-$GAR_OLD} is not checked"
-    return 0
-  fi
-  step "GKE: Artifact Registry access for JellyCloud nodes"
-  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+# Whether the setup has cloud calls to make: a service account to set up, or a previous one replaced
+gar_setup_needed() {
+  [[ -n $GAR_SRC ]] || return 1
+  [[ -n $GAR_SA || ( -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ) ]] || return 1
+  (( ! SKIP_CLOUD )) && have gcloud
+}
 
-  local pool email sa_project member
-  pool=$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" \
+# Read-only checks before the summary, so that nothing is installed when the setup cannot run:
+# Workload Identity on the cluster, and the service account (exists: used as is; missing: created).
+GAR_POOL="" GAR_NEW=0
+check_gke_gar() {
+  gar_setup_needed || return 0
+  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+  GAR_POOL=$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" \
     --project "$GCP_PROJECT" --format='value(workloadIdentityConfig.workloadPool)' 2>/dev/null || true)
-  if [[ -z $pool && -n $GAR_SA ]]; then
+  if [[ -z $GAR_POOL && -n $GAR_SA ]]; then
     warn "Workload Identity does not appear to be enabled on cluster $CLUSTER_NAME. Enable it with:
     gcloud container clusters update $CLUSTER_NAME --location $CLUSTER_LOCATION --project $GCP_PROJECT --workload-pool=$GCP_PROJECT.svc.id.goog"
     confirm "Continue anyway?" || fail "$E_ABORT" "Aborted"
   fi
-  pool=${pool:-$GCP_PROJECT.svc.id.goog}
-  member="serviceAccount:${pool}[${JELLY_NS}/${NODE_KSA}]"
-
-  (( changed )) && remove_old_gar_binding "$member"
+  GAR_POOL=${GAR_POOL:-$GCP_PROJECT.svc.id.goog}
   [[ -n $GAR_SA ]] || return 0
 
-  email=$GAR_SA
-  sa_project=${email#*@}; sa_project=${sa_project%%.*}
+  local sa_project=${GAR_SA#*@} out
+  sa_project=${sa_project%%.*}
   GAR_PROJECT=${GAR_PROJECT:-$GCP_PROJECT}
-  if gcloud iam service-accounts describe "$email" --project "$sa_project" >/dev/null 2>&1; then
-    # Existing service account: steps 3 and 4 only. Its registry access is the user's to manage.
-    ok "Using the existing service account $email (it needs read access to your registries)"
+  if out=$(gcloud iam service-accounts describe "$GAR_SA" --project "$sa_project" --format='value(email)' 2>&1); then
+    GAR_NEW=0
+    log "Artifact Registry: using the existing service account $GAR_SA (it needs read access to your registries)"
+  elif [[ $out == *NOT_FOUND* ]]; then
+    [[ $sa_project == "$GCP_PROJECT" ]] || fail "$E_INPUT" "Service account $GAR_SA not found. Only a service account of the
+    cluster's project ($GCP_PROJECT) is created; one of another project must exist."
+    GAR_NEW=1
+    log "Artifact Registry: the service account $GAR_SA will be created, with roles/artifactregistry.reader on $GAR_PROJECT"
   else
-    [[ $sa_project == "$GCP_PROJECT" ]] || die "Service account $email not found"
+    fail "$E_CLOUD" "Cannot read the service account $GAR_SA:
+    $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 2)
+    Check your gcloud login (gcloud auth login) and your access to project $sa_project."
+  fi
+}
+
+# Same steps as the manual setup in the docs, run after the confirmation and before helm (the binding
+# does not need jelly/jelly-node to exist yet):
+#   1. create the GCP service account        (new service account only)
+#   2. grant roles/artifactregistry.reader   (new service account only)
+#   3. bind it to jelly/jelly-node with roles/iam.workloadIdentityUser
+#   4. register it in the ClusterConfig (spec.credentials.gcp.serviceAccount): after helm
+# A replaced or removed service account keeps its roles; its binding to jelly/jelly-node is removed on request.
+setup_gke_gar() {
+  if [[ -n $GAR_SRC ]] && (( SKIP_CLOUD )); then
+    log "Artifact Registry: no cloud calls (--skip-cloud-setup), the Workload Identity binding is not checked"
+    return 0
+  fi
+  if [[ -n $GAR_SRC && -n ${GAR_SA:-$GAR_OLD} ]] && ! have gcloud; then
+    warn "gcloud not found: the Workload Identity binding of ${GAR_SA:-$GAR_OLD} is not checked"
+    return 0
+  fi
+  gar_setup_needed || return 0
+  step "GKE: Artifact Registry access for JellyCloud nodes"
+  local email=$GAR_SA sa_project member="serviceAccount:${GAR_POOL}[${JELLY_NS}/${NODE_KSA}]"
+
+  [[ -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ]] && remove_old_gar_binding "$member"
+  [[ -n $GAR_SA ]] || return 0
+
+  sa_project=${email#*@}; sa_project=${sa_project%%.*}
+  # Existing service account: steps 3 and 4 only. Its registry access is the user's to manage.
+  if (( GAR_NEW )); then
     run gcloud iam service-accounts create "${email%%@*}" --project "$GCP_PROJECT" \
       --display-name "JellyCloud image pulls" --description "Managed by JellyCloud" >/dev/null \
       || die "Could not create service account $email"
     done_step "Service account created: $email"
     if run gcloud projects add-iam-policy-binding "$GAR_PROJECT" --member "serviceAccount:$email" \
         --role roles/artifactregistry.reader --condition=None --quiet >/dev/null; then
-      ok "roles/artifactregistry.reader granted on project $GAR_PROJECT"
+      done_step "roles/artifactregistry.reader granted on project $GAR_PROJECT"
     else
       warn "Could not grant roles/artifactregistry.reader on $GAR_PROJECT. Make sure $email can read your registries."
     fi
@@ -1371,6 +1489,7 @@ main() {
   # Existing installation: reuse its namespace, environment and selective mode.
   # A new install goes to the namespace of the context (default: default).
   find_existing_release "$RELEASE"
+  wait_release_settled
   if [[ -n $EXISTING_NS ]]; then
     HELM_NS=$EXISTING_NS
   else
@@ -1391,6 +1510,8 @@ main() {
   [[ -z $NAMESPACES ]] || check_namespaces_exist "--namespaces" "$NAMESPACES"
   read_cluster_config
   resolve_settings
+  EXIT_CODE=$E_CLOUD
+  [[ $PLATFORM == gke ]] && check_gke_gar
 
   # 2. Pre-flight checks, with the tolerations for the node taints
   EXIT_CODE=$E_PREREQ
@@ -1420,19 +1541,15 @@ main() {
 
   write_values_file
 
-  # 3. helm --wait, then the ClusterConfig to patch
+  # 3. Platform setup (GKE), before helm: a failure leaves no Operator half configured
+  EXIT_CODE=$E_CLOUD
+  [[ $PLATFORM == gke ]] && setup_gke_gar
+
+  # 4. helm --wait, then the ClusterConfig settings
   EXIT_CODE=$E_INSTALL
   install_supervisor
   wait_cluster_config
   configure_selective_mode
-
-  # 4. Platform setup (GKE), then the ClusterConfig settings
-  EXIT_CODE=$E_CLOUD
-  if [[ $PLATFORM == gke ]]; then
-    if (( DRY_RUN )) && [[ -n $GAR_SRC ]]; then log "Dry run: the GKE Artifact Registry setup is not run"
-    else setup_gke_gar; fi
-  fi
-  EXIT_CODE=$E_INSTALL
   configure_cluster_config
 
   step "Done"

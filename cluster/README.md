@@ -58,8 +58,11 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
    - The cluster is not **GKE Autopilot** or **EKS Auto Mode**. Neither is supported, because they do not
      allow external node providers.
    - The values pass the chart's own schema (`helm template`, no cluster changes).
+   - The platform settings: on EKS the ECR role exists; on GKE the service account exists or will be
+     created, and Workload Identity is enabled. These are read-only cloud calls.
 
-   It shows a summary and asks for confirmation.
+   It shows a summary and asks for confirmation. On GKE it then sets up Artifact Registry access (see
+   [GKE: Artifact Registry](#gke-artifact-registry)), before helm.
 3. **Installs the Operator** with `helm upgrade --install … [-f <values file>] --wait`:
    - New installs go to the namespace of the `kubectl` context (`default` if it has none).
    - If the release already exists, the installer upgrades it **in its current namespace**, and keeps its
@@ -69,8 +72,7 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
    When helm has finished and there are settings to set, it waits until the Operator has created the
    `ClusterConfig` with its defaults. With `--namespaces` it also installs the `namespaced-rbac` chart.
 4. **Updates the `ClusterConfig`** with the settings given as options or answers: cluster name, scheduling
-   mode, ECR role, GCP service account, Azure client ID. On GKE it first sets up Artifact Registry access
-   (see [GKE: Artifact Registry](#gke-artifact-registry)). Settings that were not given keep their current
+   mode, ECR role, GCP service account, Azure client ID. Settings that were not given keep their current
    values, so changes made in the Console or with `kubectl` stay. The installer adds no defaults of its own.
 
 The steps follow [Cluster Setup](https://docs.jellycloud.io/configuration/cluster-setup).
@@ -132,8 +134,11 @@ attach pull secrets to your workloads.
 
 By default it uses the cluster's existing IAM roles. To give it a dedicated IAM role instead (IRSA), pass
 `--ecr-role-arn ARN`, or enter the ARN when the installer asks. An empty answer, or `--ecr-role-arn ''`, goes
-back to the existing roles. The installer makes no AWS IAM calls: create the role yourself, for example in
-Terraform. It needs:
+back to the existing roles. Create the role yourself, for example in Terraform; the installer creates and
+changes nothing in IAM. It checks that the role exists (`aws iam get-role`) and stops if it does not, and
+warns when the trust policy does not allow `jelly/jelly-node`. Without the `aws` CLI, with
+`--skip-cloud-setup`, or when your AWS login is for another account than the role's, the check is
+skipped. The role needs:
 
 - a trust policy for `system:serviceaccount:jelly:jelly-node` through the cluster's IAM OIDC provider;
 - the `AmazonEC2ContainerRegistryReadOnly` policy, or equivalent ECR read access.
@@ -160,7 +165,9 @@ In both cases it then binds the service account to `jelly/jelly-node` (`roles/ia
 for `<project>.svc.id.goog[jelly/jelly-node]`), and sets it in the `ClusterConfig`
 (`spec.credentials.gcp.serviceAccount`).
 
-The installer makes these calls after `helm`, before it updates the `ClusterConfig`. A service account from
+The installer checks the service account and Workload Identity before the summary, and makes the changes
+after you confirm and **before** `helm`: when a gcloud call fails, nothing is installed. The binding does not
+need `jelly/jelly-node` to exist yet. The `ClusterConfig` is updated after `helm`. A service account from
 another project must already exist. Workload Identity must be enabled on the cluster.
 
 **Changing or removing it.** Pass another service account, or `--gar-service-account ''` to remove it. The
@@ -299,7 +306,7 @@ Options marked *clearable* accept `''`: it removes the setting from the `Cluster
 | `--seamless` | Switch from selective mode back to cluster-wide access |
 | `--rbac-version V` | Version of the `namespaced-rbac` chart (default: the Supervisor version) |
 | `--scheduling-mode allowed\|forbidden` | Cluster-wide default mode of operation |
-| `--ecr-role-arn ARN` | EKS, clearable: dedicated IAM role for ECR pulls through `jelly/jelly-node` (default: the existing roles) |
+| `--ecr-role-arn ARN` | EKS, clearable: existing IAM role for ECR pulls through `jelly/jelly-node`, checked to exist (default: the existing roles) |
 | `--gar-service-account SA` | GKE, clearable: GCP service account, name or email. Used as is if it exists, created with `roles/artifactregistry.reader` if not. |
 | `--gar-project ID` | GKE: project a new service account gets read access to (default: the cluster project) |
 | `--aks-client-id GUID` | AKS, clearable: dedicated managed identity for the whole cluster (default: the kubelet identity) |
@@ -334,8 +341,9 @@ run before anything is changed.
 ## Permissions
 
 - **Kubernetes:** cluster-admin. The Operator installs CRDs and cluster-scoped RBAC.
-- **EKS:** no AWS IAM permissions. A dedicated ECR role is created outside the installer, and the cluster
-  needs an IAM OIDC provider for it (`eksctl utils associate-iam-oidc-provider --cluster <name> --approve`).
+- **EKS:** no AWS IAM changes. To check a dedicated ECR role, read access: `iam:GetRole`,
+  `eks:DescribeCluster` (and `sts:GetCallerIdentity`). The role is created outside the installer, and the
+  cluster needs an IAM OIDC provider for it (`eksctl utils associate-iam-oidc-provider --cluster <name> --approve`).
 - **GKE Artifact Registry setup:** `roles/iam.serviceAccountAdmin` on the service account's project. For a new
   service account, also `roles/resourcemanager.projectIamAdmin` on the project it reads from (or Owner).
   Workload Identity must be enabled on the cluster.
