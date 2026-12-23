@@ -24,6 +24,7 @@
 #   --version V            Supervisor Helm chart version (required)
 #   --context NAME         kubectl context (default: current)
 #   --env NAME             JellyCloud environment (default: the release's, else prod)
+#   --minidev NAME         JellyCloud mini dev environment (default: the release's, else none)
 #   --installer PATH       installer to test (default: ../install.sh next to this script)
 #   --ecr-role-arn ARN     EKS: role set during the test (default: a role that does not exist)
 #   --gar-service-account EMAIL
@@ -46,7 +47,7 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 INSTALLER="$HERE/../install.sh"
-VERSION="" CTX="" ENV_NAME="" ROLE_ARN="" CLIENT_ID="" GAR_SA="" EXPECT_NAME="" TIMEOUT=600 YES=0
+VERSION="" CTX="" ENV_NAME="" MINIDEV="" ROLE_ARN="" CLIENT_ID="" GAR_SA="" EXPECT_NAME="" TIMEOUT=600 YES=0
 GKE_CLOUD=0 GCP_PROJECT="" LOCATION=""
 CC="clusterconfig.controller.jellycloud.io/cluster-config"
 TOL_KEY="jellycloud-e2e"
@@ -56,6 +57,7 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION=$2; shift 2 ;;
     --context) CTX=$2; shift 2 ;;
     --env) ENV_NAME=$2; shift 2 ;;
+    --minidev) MINIDEV=$2; shift 2 ;;
     --installer) INSTALLER=$2; shift 2 ;;
     --ecr-role-arn) ROLE_ARN=$2; shift 2 ;;
     --aks-client-id) CLIENT_ID=$2; shift 2 ;;
@@ -264,6 +266,8 @@ if [[ -n $ORIG_NS ]]; then
   ( umask 077; h get values jellycloud -n "$ORIG_NS" -o yaml 2>/dev/null | { fv_dump - >"$ORIG_VALUES"; } )
   [[ -z $ENV_NAME ]] && ENV_NAME=$(fv "$ORIG_VALUES" env)
   [[ $ENV_NAME == "<missing>" ]] && ENV_NAME=""
+  [[ -z $MINIDEV ]] && MINIDEV=$(fv "$ORIG_VALUES" minidev)
+  [[ $MINIDEV == "<missing>" ]] && MINIDEV=""
   ORIG_TOLS=$(fv "$ORIG_VALUES" common.tolerations)
   case $ORIG_TOLS in "<missing>"|"[]"|null) ORIG_TOLS="" ;; esac
   ORIG_EXTRA=$(fv_extra "$ORIG_VALUES")
@@ -274,6 +278,8 @@ if [[ -n $ORIG_NS ]]; then
   fi
 fi
 ENV_NAME=${ENV_NAME:-prod}
+ENV_OPTS=(--env "$ENV_NAME")
+[[ -n $MINIDEV ]] && ENV_OPTS+=(--minidev "$MINIDEV")
 SELECTIVE_OPTS=()
 [[ -n $NAMESPACES ]] && SELECTIVE_OPTS=(--namespaces "$NAMESPACES")
 
@@ -293,7 +299,7 @@ NEW_NS=${NEW_NS:-default}
 
 cat <<EOF
 Context:     $CTX ($PLATFORM)
-Installer:   $INSTALLER, Supervisor $VERSION, env $ENV_NAME
+Installer:   $INSTALLER, Supervisor $VERSION, env $ENV_NAME${MINIDEV:+, minidev $MINIDEV}
 Release:     $RELEASE_TEXT
 ClusterConfig now: clusterName='$ORIG_NAME' scheduling.mode='$ORIG_MODE' $CRED_PATH='$ORIG_CRED'
 Logs:        $W
@@ -360,7 +366,7 @@ stop_early() {
   printf '\n%sTest stopped: %s%s\n' "$R" "$1" "$Z"
   if (( UNINSTALLED )) && [[ -z $(release_ns) ]]; then
     echo "JellyCloud is not installed now. Install it again with:"
-    echo "  JELLY_API_KEY=<key> $INSTALLER --context '$CTX' --version $VERSION --env $ENV_NAME${NAMESPACES:+ --namespaces $NAMESPACES}"
+    echo "  JELLY_API_KEY=<key> $INSTALLER --context '$CTX' --version $VERSION ${ENV_OPTS[*]}${NAMESPACES:+ --namespaces $NAMESPACES}"
   fi
   restore_cluster_config
   echo "Logs: $W"
@@ -434,7 +440,7 @@ section "2.2 Install: the values file as is (-y), the ClusterConfig options afte
 VF="$W/values.yaml"
 printf 'common:\n  tolerations: %s\n' "$TOLS_INSTALL" >"$VF"
 sum=$(checksum "$VF")
-inst install -f "$VF" --env "$ENV_NAME" --scheduling-mode allowed "$CRED_OPT" "$CRED_VALUE" \
+inst install -f "$VF" "${ENV_OPTS[@]}" --scheduling-mode allowed "$CRED_OPT" "$CRED_VALUE" \
   ${SELECTIVE_OPTS[@]+"${SELECTIVE_OPTS[@]}"} ${PLATFORM_OPTS[@]+"${PLATFORM_OPTS[@]}"}
 expect_rc 0
 (( RC == 0 )) || stop_early "the install failed (see $LOG)"
@@ -476,6 +482,7 @@ expect_no_log "Updating the ClusterConfig"
 expect "values file (unchanged)" "$(checksum "$VF")" "$sum"
 expect_log "Operator release 'jellycloud' installed in namespace '$NEW_NS'"
 expect "release env (kept)" "$(h get values jellycloud -n "$NEW_NS" -o yaml 2>/dev/null | { fv - env; })" "$ENV_NAME"
+[[ -n $MINIDEV ]] && expect "release minidev (kept)" "$(h get values jellycloud -n "$NEW_NS" -o yaml 2>/dev/null | { fv - minidev; })" "$MINIDEV"
 eventually "JellyCloud pods not running" 0 pods_not_running
 eventually "JellyCloud pods that tolerate $TOL_KEY" 0 pods_tolerating
 expect "ClusterConfig clusterName (kept)" "$(cc .spec.global.clusterName)" "$name1"

@@ -75,6 +75,7 @@ unset JELLY_API_KEY   # keep the key out of the environment of kubectl, helm, aw
 VERSION=""
 VALUES_FILE="jellycloud-values.yaml"
 ENV_NAME=""
+MINIDEV=""         # internal: JellyCloud mini dev environment (helm value minidev)
 NAMESPACES=""
 SEAMLESS=0
 RBAC_VERSION=""
@@ -402,6 +403,7 @@ validate_options() {
   check_value --version "$VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
   check_value --rbac-version "$RBAC_VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
   check_value --env "$ENV_NAME" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
+  check_value --minidev "$MINIDEV" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
   check_value --cluster-name "$CLUSTER_NAME" "$NAME_RE" "letters, digits, '.', '_' and '-' only"
   check_value --cluster-location "$CLUSTER_LOCATION" '^[a-z0-9-]+$' "a region or zone such as us-east-1 or europe-west1-b"
   check_value --project "$GCP_PROJECT" "$GCP_ID_RE" "a GCP project ID"
@@ -768,16 +770,20 @@ preflight_checks() {
   fi
 }
 
-# On upgrade, keep the environment of the installed release unless --env or the values file
-# gives one: helm upgrade would otherwise reset it to the chart default.
+# On upgrade, keep the environment (env, minidev) of the installed release unless an option or the
+# values file gives it: helm upgrade would otherwise reset it to the chart default.
 keep_release_values() {
-  local v
-  [[ -z $ENV_NAME ]] || return 0
-  ! rv_get "$TMP_DIR/file.txt" env >/dev/null || return 0
+  local values v
   [[ -n $EXISTING_NS ]] || return 0
-  v=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' \
-    | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1 || true)
-  if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; fi
+  values=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' || true)
+  if [[ -z $ENV_NAME ]] && ! rv_get "$TMP_DIR/file.txt" env >/dev/null; then
+    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; fi
+  fi
+  if [[ -z $MINIDEV ]]; then
+    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"minidev":"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then MINIDEV=$v; fi
+  fi
   return 0
 }
 
@@ -1000,6 +1006,7 @@ HELM_SETS=()
 helm_sets() {
   HELM_SETS=()
   [[ -n $ENV_NAME ]] && HELM_SETS+=(--set "env=$ENV_NAME")
+  [[ -n $MINIDEV ]] && HELM_SETS+=(--set "minidev=$MINIDEV")
   [[ -n $NAMESPACED ]] && HELM_SETS+=(--set-json "security.namespaced=$NAMESPACED")
   return 0
 }
@@ -1426,6 +1433,7 @@ parse_args() {
       -f|--values) need_arg "$@"; VALUES_FILE=$2; shift 2 ;;
       --toleration) need_value "$@"; TOL_SPECS+=("$2"); TOL_SET=1; shift 2 ;;
       --env) need_arg "$@"; ENV_NAME=$2; shift 2 ;;
+      --minidev) need_arg "$@"; MINIDEV=$2; shift 2 ;;
       --context) need_arg "$@"; CONTEXT=$2; shift 2 ;;
       --platform) need_arg "$@"; PLATFORM=$(lc "$2"); PLATFORM_SOURCE="--platform"; shift 2 ;;
       --cluster-name) need_arg "$@"; CLUSTER_NAME=$2; CLUSTER_NAME_OPT=1; shift 2 ;;
