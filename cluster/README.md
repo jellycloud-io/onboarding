@@ -4,26 +4,29 @@
 applies the setup specific to AKS, EKS or GKE.
 
 ```bash
-JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
-```
-
-The JellyCloud Console (**Add > Add Cluster**) shows the command with your API key and the current version.
-
-## API key
-
-The installer needs the tenant API key, shown in the Console under **Add > Add Cluster**. It takes it from:
-
-1. `JELLY_API_KEY`, as in the command above;
-2. `--api-key KEY` (not recommended: command-line arguments end up in the shell history);
-3. a prompt. When neither is set, an interactive run asks for the key and you paste it. The input is hidden:
-
-```bash
 bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
 ```
 
-A non-interactive run (`-y`, or no terminal) does not ask. It stops with exit code 2 until `JELLY_API_KEY`
-is set. The installer never prints the key, never writes it to the values file, and keeps it out of the
-process list: it passes the key to `helm` through a temporary private file.
+The installer asks for your tenant API key; paste it from the JellyCloud Console (**Add > Add Cluster**),
+which also shows the current version. Without `--version`, the installer uses the latest Supervisor chart.
+
+## API key
+
+The installer needs the tenant API key, shown in the Console under **Add > Add Cluster**:
+
+- **At the prompt (recommended).** Run the installer without `--api-key`, as in the command above: an
+  interactive run asks for the key and you paste it. The input is hidden, and the key stays out of the shell
+  history.
+- **With `--api-key KEY`**, for non-interactive runs (`-y`, CI, Terraform). Command-line arguments end up
+  in the shell history. After the run, remove the command from it (bash: `history -d <number>`; zsh: delete
+  the line in `~/.zsh_history`), or start the command with a space if your shell skips those (bash:
+  `HISTCONTROL=ignorespace`; zsh: `setopt HIST_IGNORE_SPACE`). In CI, pass the key from a variable filled by
+  your secret store, `--api-key "$JELLY_KEY"`: the history then holds the variable name, not the key.
+
+A non-interactive run (`-y`, or no terminal) does not ask: without `--api-key` it stops with exit code 2.
+The installer never prints the key and never writes it to the values file. It passes the key to `helm`
+through a temporary private file. While the installer runs, a key given with `--api-key` is visible in its
+command line to other users of the machine (`ps`); a key typed at the prompt is not.
 
 The installer runs helm with your settings, waits for it to finish, and then sets the cluster settings in
 the `ClusterConfig` resource that the Operator creates. A Helm values file, `jellycloud-values.yaml` in
@@ -34,8 +37,8 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
 
 1. **Checks the inputs and defines the platform.**
    - It connects to the cluster: the current `kubectl` context, or the one given with `--context`.
-   - It checks the API key (`JELLY_API_KEY`, `--api-key`, or asks for it, see [API key](#api-key)), `--version` (required) and the
-     other options, and that the chart version exists.
+   - It checks the API key (`--api-key`, or asks for it, see [API key](#api-key)), `--version` (default: the
+     latest chart) and the other options, and that the chart version exists.
    - It detects the platform from the nodes, unless `--platform` is given:
      - first their `providerID`: `aws://` is EKS, `gce://` is GKE, `azure://` is AKS, Oracle (`ocid1.…`) is `other`;
      - then their labels: `eks.amazonaws.com/…`, `cloud.google.com/gke-…`, `kubernetes.azure.com/…`.
@@ -58,11 +61,12 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
    - The cluster is not **GKE Autopilot** or **EKS Auto Mode**. Neither is supported, because they do not
      allow external node providers.
    - The values pass the chart's own schema (`helm template`, no cluster changes).
-   - The platform settings: on EKS the ECR role exists; on GKE the service account exists or will be
-     created, and Workload Identity is enabled. These are read-only cloud calls.
+   - The platform settings, with read-only cloud calls: on EKS the ECR role exists; on GKE the service
+     account exists, has `roles/artifactregistry.reader` and is bound to `jelly/jelly-node` (if not, the
+     installer asks to bind it), and Workload Identity is enabled.
 
-   It shows a summary and asks for confirmation. On GKE it then sets up Artifact Registry access (see
-   [GKE: Artifact Registry](#gke-artifact-registry)), before helm.
+   It shows a summary and asks for confirmation. On GKE it then makes the binding you agreed to, before helm
+   (see [GKE: Artifact Registry](#gke-artifact-registry)).
 3. **Installs the Operator** with `helm upgrade --install … [-f <values file>] --wait`:
    - New installs go to the namespace of the `kubectl` context (`default` if it has none).
    - If the release already exists, the installer upgrades it **in its current namespace**.
@@ -149,25 +153,40 @@ the installer keeps it and does not ask.
 ### GKE: Artifact Registry
 
 JellyCloud nodes pull from Artifact Registry as the Kubernetes service account `jelly/jelly-node`, through a
-GCP service account (Workload Identity). Pass it with `--gar-service-account` (name or email), or enter it
-when the installer asks. An empty answer, or `-y` without it, skips this setup. When the `ClusterConfig`
-already has a service account, the installer keeps it and does not ask.
+GCP service account (Workload Identity). Without a service account nothing is set up, and JellyCloud nodes
+do not pull from Artifact Registry. Pass it with `--gar-service-account` (name or email), or enter it when the
+installer asks; an empty answer, or `-y` without it, skips it. When the `ClusterConfig` already has a service
+account, the installer keeps it and does not ask.
 
-The installer checks whether the service account exists:
+Create the service account and grant it read access yourself. The installer does not do it for you:
 
-| Service account | What the installer does |
-|---|---|
-| **Exists** | Uses it as is: it must already read your registries (`roles/artifactregistry.reader`). |
-| **New name** | Creates it in the cluster's project and grants it `roles/artifactregistry.reader` on the project (or on `--gar-project`). |
+```bash
+gcloud projects add-iam-policy-binding <project-name> \
+  --member="serviceAccount:<gcp-service-account-email>" \
+  --role="roles/artifactregistry.reader"
+```
 
-In both cases it then binds the service account to `jelly/jelly-node` (`roles/iam.workloadIdentityUser`
-for `<project>.svc.id.goog[jelly/jelly-node]`), and sets it in the `ClusterConfig`
-(`spec.credentials.gcp.serviceAccount`).
+The installer then checks, before the summary:
 
-The installer checks the service account and Workload Identity before the summary, and makes the changes
-after you confirm and **before** `helm`: when a gcloud call fails, nothing is installed. The binding does not
-need `jelly/jelly-node` to exist yet. The `ClusterConfig` is updated after `helm`. A service account from
-another project must already exist. Workload Identity must be enabled on the cluster.
+1. The service account exists. If not, it stops (exit code 2).
+2. It has `roles/artifactregistry.reader` on the project (the cluster's project, or `--gar-project`). If not,
+   it stops with the command above. A grant on a single repository is not detected.
+3. It is bound to `jelly/jelly-node`. If not, the installer shows the command and asks to run it after the
+   summary (`-y` runs it). If you decline, it warns that JellyCloud nodes cannot pull from Artifact Registry
+   until the binding is made, and continues:
+
+   ```bash
+   gcloud iam service-accounts add-iam-policy-binding <gcp-service-account-email> \
+     --project=<project-name> \
+     --role=roles/iam.workloadIdentityUser \
+     --member="serviceAccount:<project-name>.svc.id.goog[jelly/jelly-node]"
+   ```
+
+The binding runs before `helm`, so a failure leaves nothing installed; it does not need `jelly/jelly-node` to
+exist yet. After `helm`, the installer sets the service account in the `ClusterConfig`
+(`spec.credentials.gcp.serviceAccount`). When `gcloud` is not installed, not logged in, or has no access,
+the checks are skipped with a message and the commands to run, and the service account is still set.
+Workload Identity must be enabled on the cluster.
 
 **Changing or removing it.** Pass another service account, or `--gar-service-account ''` to remove it. The
 previous service account keeps its roles, because it may be used elsewhere. Its binding to `jelly/jelly-node`
@@ -175,10 +194,14 @@ is no longer needed: an interactive run offers to remove it, and `-y` prints the
 
 ### AKS: managed identities
 
-By default JellyCloud nodes use the cluster's kubelet identity: the Operator sets it in the `ClusterConfig`
-(`spec.credentials.azure.clientID`) when it creates it. To use a dedicated managed identity for the whole
-cluster, pass `--aks-client-id <guid>`, or enter it when the installer asks on a new install. An empty answer
-keeps the kubelet identity. `--aks-client-id ''` removes the client ID from the `ClusterConfig`.
+JellyCloud nodes use the cluster's kubelet identity. The installer reads it from the node label
+`kubernetes.azure.com/kubelet-identity-client-id`, and the Operator sets it in the `ClusterConfig`
+(`spec.credentials.azure.clientID`) when it creates it: nothing to do.
+
+When no node has that label, an interactive run asks for the client ID of a managed identity (empty: skip).
+With the `az` CLI logged in, it offers to list the managed identities of the nodes' resource group
+(`MC_…`) to choose from. With `-y`, it warns; pass `--aks-client-id <guid>`. `--aks-client-id` also replaces
+the identity for the whole cluster, and `--aks-client-id ''` removes it from the `ClusterConfig`.
 
 The Client ID is shown in the Azure Portal under **Managed Identities > (identity) > Overview**. Do not use
 the Object (principal) ID.
@@ -216,10 +239,11 @@ unless `--ignore-checks` is given.
 
 ## Examples
 
-The examples below assume `export JELLY_API_KEY='<api-key>'`, except the first one.
+The interactive examples ask for the API key (hidden input). The non-interactive ones (`-y`) pass it with
+`--api-key "$JELLY_KEY"`, from a variable, so that the history holds the variable name, not the key (see
+[API key](#api-key)).
 
-Interactive. Without `JELLY_API_KEY`, the installer asks for the API key (hidden input), then for the
-optional steps:
+Interactive: the installer asks for the API key, then for the optional steps:
 
 ```bash
 ./install.sh --version 0.44.0
@@ -228,13 +252,13 @@ optional steps:
 Headless (IaC or CI): no questions, the settings come from the options (and the values file, if it exists):
 
 ```bash
-./install.sh -y --version 0.44.0 --context my-cluster --values clusters/my-cluster.yaml
+./install.sh -y --api-key "$JELLY_KEY" --version 0.44.0 --context my-cluster --values clusters/my-cluster.yaml
 ```
 
 Upgrade, with the existing values file as is and the `ClusterConfig` settings kept:
 
 ```bash
-./install.sh -y --version 0.45.0
+./install.sh -y --api-key "$JELLY_KEY" --version 0.45.0
 ```
 
 Change a setting of the `ClusterConfig`:
@@ -261,7 +285,7 @@ EKS with a dedicated IAM role for ECR pulls (it must trust `system:serviceaccoun
 ./install.sh --version 0.44.0 --ecr-role-arn arn:aws:iam::123456789012:role/my-ecr-reader
 ```
 
-GKE with a new service account that reads the registries of another project:
+GKE with a service account that reads the registries of another project:
 
 ```bash
 ./install.sh --version 0.44.0 --gar-service-account jellycloud-gar-reader --gar-project my-registry-project
@@ -292,8 +316,8 @@ Options marked *clearable* accept `''`: it removes the setting from the `Cluster
 
 | Option | Description |
 |---|---|
-| `--version V` | **Required.** Supervisor chart version, as shown in the Console |
-| `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY`, or let an interactive run ask for it (hidden input), because arguments end up in the shell history. See [API key](#api-key). |
+| `--version V` | Supervisor chart version, as shown in the Console (default: the latest) |
+| `--api-key KEY` | Tenant API key. If missing, interactive runs ask for it (hidden input), which is recommended: arguments end up in the shell history. See [API key](#api-key). |
 | `-f`, `--values FILE` | Values file with the tolerations (default: `jellycloud-values.yaml`). Written when tolerations are needed. If it exists, interactive runs ask whether to use it as is or to generate its tolerations again. |
 | `--toleration SPEC` | Toleration for the Operator pods, repeatable. See [Taints](#taints). |
 | `--context NAME` | kubectl context (default: current). For another kubeconfig file, set `KUBECONFIG`. |
@@ -305,9 +329,9 @@ Options marked *clearable* accept `''`: it removes the setting from the `Cluster
 | `--rbac-version V` | Version of the `namespaced-rbac` chart (default: the Supervisor version) |
 | `--scheduling-mode allowed\|forbidden` | Cluster-wide default mode of operation |
 | `--ecr-role-arn ARN` | EKS, clearable: existing IAM role for ECR pulls through `jelly/jelly-node`, checked to exist (default: the existing roles) |
-| `--gar-service-account SA` | GKE, clearable: GCP service account, name or email. Used as is if it exists, created with `roles/artifactregistry.reader` if not. |
-| `--gar-project ID` | GKE: project a new service account gets read access to (default: the cluster project) |
-| `--aks-client-id GUID` | AKS, clearable: dedicated managed identity for the whole cluster (default: the kubelet identity) |
+| `--gar-service-account SA` | GKE, clearable: existing GCP service account, name or email, with `roles/artifactregistry.reader` (checked). The installer asks to bind it to `jelly/jelly-node` if needed. |
+| `--gar-project ID` | GKE: project where the service account has `roles/artifactregistry.reader` (default: the cluster project) |
+| `--aks-client-id GUID` | AKS, clearable: managed identity for the whole cluster (default: the kubelet identity from the node labels) |
 | `--skip-cloud-setup` | Ask nothing about the platform and make no cloud calls |
 | `--timeout S` | How long to wait for helm, then for the `ClusterConfig`, in seconds (default: 600) |
 | `-y`, `--yes` | Non-interactive. Settings come from the options only; an existing values file is used as is. |
@@ -334,7 +358,7 @@ run before anything is changed.
 | 4 | Prerequisites or pre-flight checks failed (tools, chart version, Kubernetes version, permissions, node taints, unsupported platform) |
 | 5 | The Operator install or configuration failed (Helm, selective mode, `ClusterConfig` update) |
 | 6 | The Operator did not create the `ClusterConfig` within `--timeout` |
-| 7 | The platform setup failed (Artifact Registry) |
+| 7 | The platform setup failed (the Artifact Registry binding) |
 
 ## Permissions
 
@@ -342,9 +366,10 @@ run before anything is changed.
 - **EKS:** no AWS IAM changes. To check a dedicated ECR role, read access: `iam:GetRole`,
   `eks:DescribeCluster` (and `sts:GetCallerIdentity`). The role is created outside the installer, and the
   cluster needs an IAM OIDC provider for it (`eksctl utils associate-iam-oidc-provider --cluster <name> --approve`).
-- **GKE Artifact Registry setup:** `roles/iam.serviceAccountAdmin` on the service account's project. For a new
-  service account, also `roles/resourcemanager.projectIamAdmin` on the project it reads from (or Owner).
-  Workload Identity must be enabled on the cluster.
+- **GKE Artifact Registry:** to check, read access to the IAM policies of the project and the service account
+  (for example `roles/iam.securityReviewer`). To make the binding, `roles/iam.serviceAccountAdmin` on the
+  service account (or Owner). Workload Identity must be enabled on the cluster.
+- **AKS:** none. To list the managed identities, `az` logged in with read access to the nodes' resource group.
 
 ## Uninstall
 
@@ -353,5 +378,5 @@ removes that namespace. On disconnect, JellyCloud stops the workloads running on
 metadata. Persistent volumes are kept. JellyCloud deletes them after 24 hours if the cluster is not
 reconnected.
 
-The GCP service account created for Artifact Registry stays in place, and so does the values file. Delete
-them yourself if you no longer need them.
+The GCP service account and its binding to `jelly/jelly-node` stay in place, and so does the values file.
+Remove them yourself if you no longer need them.

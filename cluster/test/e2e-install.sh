@@ -18,10 +18,14 @@
 # Each run uses values files in a temporary folder; jellycloud-values.yaml in the current folder is not touched.
 #
 # Usage:
-#   JELLY_API_KEY=<key> test/e2e-install.sh --version <version> [options]
+#   test/e2e-install.sh [--version <version>] [options]
+#
+# The test asks for the tenant API key at the start (hidden input), unless --api-key gives it. It passes the
+# key to every installer run with --api-key, and never prints it.
 #
 # Options:
-#   --version V            Supervisor Helm chart version (required)
+#   --api-key KEY          tenant API key (default: asked). Command-line arguments end up in the shell history.
+#   --version V            Supervisor Helm chart version (default: the latest)
 #   --context NAME         kubectl context (default: current)
 #   --env NAME             JellyCloud environment (default: the release's, else prod)
 #   --minidev NAME         JellyCloud mini dev environment (default: the release's, else none)
@@ -30,9 +34,10 @@
 #   --gar-service-account EMAIL
 #                          GKE: service account set during the test (default: one that does not exist,
 #                          jellycloud-e2e-test@<project>.iam.gserviceaccount.com)
-#   --gke-cloud-setup      GKE: let the installer make its gcloud calls (create the service account when
-#                          missing, grant roles/artifactregistry.reader, bind Workload Identity).
-#                          Default: the runs pass --skip-cloud-setup, so nothing changes in GCP.
+#   --gke-cloud-setup      GKE: let the installer make its gcloud calls: check the service account
+#                          (it must exist and have roles/artifactregistry.reader: pass
+#                          --gar-service-account) and bind it to jelly/jelly-node when it is not.
+#                          Default: the runs pass --skip-cloud-setup, so nothing is read or changed in GCP.
 #   --project ID           GKE: project of the cluster, when the context is not gke_<project>_<location>_<name>
 #   --cluster-location LOC GKE: region or zone of the cluster, same case
 #   --aks-client-id GUID   AKS: client ID set during the test (default: an identity that does not exist)
@@ -47,7 +52,7 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 INSTALLER="$HERE/../install.sh"
-VERSION="" CTX="" ENV_NAME="" MINIDEV="" ROLE_ARN="" CLIENT_ID="" GAR_SA="" EXPECT_NAME="" TIMEOUT=600 YES=0
+VERSION="" API_KEY="" CTX="" ENV_NAME="" MINIDEV="" ROLE_ARN="" CLIENT_ID="" GAR_SA="" EXPECT_NAME="" TIMEOUT=600 YES=0
 GKE_CLOUD=0 GCP_PROJECT="" LOCATION=""
 CC="clusterconfig.controller.jellycloud.io/cluster-config"
 TOL_KEY="jellycloud-e2e"
@@ -55,6 +60,7 @@ TOL_KEY="jellycloud-e2e"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --version) VERSION=$2; shift 2 ;;
+    --api-key) API_KEY=$2; shift 2 ;;
     --context) CTX=$2; shift 2 ;;
     --env) ENV_NAME=$2; shift 2 ;;
     --minidev) MINIDEV=$2; shift 2 ;;
@@ -72,8 +78,13 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
-[[ -n $VERSION ]] || { echo "--version is required" >&2; exit 2; }
-[[ -n ${JELLY_API_KEY:-} ]] || { echo "Set JELLY_API_KEY" >&2; exit 2; }
+VERSION_OPTS=()
+[[ -n $VERSION ]] && VERSION_OPTS=(--version "$VERSION")
+if [[ -z $API_KEY ]]; then
+  [[ -t 0 ]] || { echo "Pass --api-key (no terminal to ask for it)" >&2; exit 2; }
+  read -rs -p "Tenant API key (hidden): " API_KEY; echo
+  [[ -n $API_KEY ]] || { echo "The API key is required" >&2; exit 2; }
+fi
 [[ -f $INSTALLER ]] || { echo "Installer not found: $INSTALLER" >&2; exit 2; }
 CTX=${CTX:-$(kubectl config current-context)}
 
@@ -167,7 +178,7 @@ expect_no_changes() {
 inst() {
   local name=$1; shift
   printf '  > install.sh %s\n' "$*"
-  run_logged "$name" bash "$INSTALLER" --version "$VERSION" --context "$CTX" -y --timeout "$TIMEOUT" "$@"
+  run_logged "$name" bash "$INSTALLER" --api-key "$API_KEY" ${VERSION_OPTS[@]+"${VERSION_OPTS[@]}"} --context "$CTX" -y --timeout "$TIMEOUT" "$@"
 }
 # refused NAME MESSAGE [options]: the installer stops with exit code 2 and MESSAGE, and writes no values file
 refused() {
@@ -240,7 +251,12 @@ case $PLATFORM in
     ALIAS=gcp NAME_UC=GKE OTHER_PLATFORM=eks OTHER_NAME=EKS
     FOREIGN_OPT=--ecr-role-arn FOREIGN_VALUE=arn:aws:iam::000000000000:role/jellycloud-e2e-test FOREIGN_NAME=EKS
     SA_ANN='iam\.gke\.io/gcp-service-account'
-    (( GKE_CLOUD )) || PLATFORM_OPTS+=(--skip-cloud-setup)
+    if (( GKE_CLOUD )); then
+      [[ -n $GAR_SA ]] || { echo "--gke-cloud-setup needs --gar-service-account: an existing service account with roles/artifactregistry.reader" >&2; exit 2; }
+      CRED_VALUE2=$CRED_VALUE
+    else
+      PLATFORM_OPTS+=(--skip-cloud-setup)
+    fi
     [[ -n $GCP_PROJECT ]] && PLATFORM_OPTS+=(--project "$GCP_PROJECT")
     [[ -n $LOCATION ]] && PLATFORM_OPTS+=(--cluster-location "$LOCATION") ;;
   aks)
@@ -299,7 +315,7 @@ NEW_NS=${NEW_NS:-default}
 
 cat <<EOF
 Context:     $CTX ($PLATFORM)
-Installer:   $INSTALLER, Supervisor $VERSION, env $ENV_NAME${MINIDEV:+, minidev $MINIDEV}
+Installer:   $INSTALLER, Supervisor ${VERSION:-latest}, env $ENV_NAME${MINIDEV:+, minidev $MINIDEV}
 Release:     $RELEASE_TEXT
 ClusterConfig now: clusterName='$ORIG_NAME' scheduling.mode='$ORIG_MODE' $CRED_PATH='$ORIG_CRED'
 Logs:        $W
@@ -323,7 +339,7 @@ cat <<EOF
   - gives the JellyCloud pods a toleration for the taint '$TOL_KEY' (removed by the upgrade)
 EOF
 if [[ $PLATFORM == gke ]]; then
-  if (( GKE_CLOUD )); then echo "  - gcloud: $CRED_VALUE is created when missing, granted roles and bound to jelly/jelly-node"
+  if (( GKE_CLOUD )); then echo "  - gcloud: $CRED_VALUE is checked, and bound to jelly/jelly-node when it is not (the binding stays)"
   else echo "  - no gcloud calls (--skip-cloud-setup): no Workload Identity binding is set up"; fi
 fi
 echo "At the end, or when the test stops early (error, Ctrl-C), the ClusterConfig is set back."
@@ -366,7 +382,7 @@ stop_early() {
   printf '\n%sTest stopped: %s%s\n' "$R" "$1" "$Z"
   if (( UNINSTALLED )) && [[ -z $(release_ns) ]]; then
     echo "JellyCloud is not installed now. Install it again with:"
-    echo "  JELLY_API_KEY=<key> $INSTALLER --context '$CTX' --version $VERSION ${ENV_OPTS[*]}${NAMESPACES:+ --namespaces $NAMESPACES}"
+    echo "  $INSTALLER --context '$CTX' ${VERSION_OPTS[*]} ${ENV_OPTS[*]}${NAMESPACES:+ --namespaces $NAMESPACES}"
   fi
   restore_cluster_config
   echo "Logs: $W"
@@ -379,15 +395,12 @@ part "Part 1. Input checks: the installer stops with exit code 2 and changes not
 CASE="input"
 first=${#LOGS[@]}
 
-section "1.1 Missing API key, missing --version"
-printf '  > install.sh (no JELLY_API_KEY) -y\n'
-run_logged no-api-key env -u JELLY_API_KEY bash "$INSTALLER" --version "$VERSION" --context "$CTX" -y -f "$W/never.yaml"
+section "1.1 Missing API key, invalid --version"
+printf '  > install.sh (no --api-key) -y\n'
+run_logged no-api-key bash "$INSTALLER" ${VERSION_OPTS[@]+"${VERSION_OPTS[@]}"} --context "$CTX" -y -f "$W/never.yaml"
 expect_rc 2
-expect_log "The API key is required: set JELLY_API_KEY (or pass --api-key)"
-printf '  > install.sh (no --version) -y\n'
-run_logged no-version bash "$INSTALLER" --context "$CTX" -y -f "$W/never.yaml"
-expect_rc 2
-expect_log "--version is required"
+expect_log "The API key is required: pass --api-key"
+refused bad-version "Invalid --version 'not-a-version'" --version not-a-version
 
 section "1.2 Invalid option values"
 refused unknown-option "Unknown argument: --force" --force
@@ -566,7 +579,7 @@ expect "ClusterConfig $CRED_PATH" "$(cc "$CRED_JSON")" "$ORIG_CRED"
 [[ -n $SA_ANN ]] && eventually "jelly-node service account annotation" "$ORIG_CRED" sa_ann
 
 CASE="secrets"
-if grep -rqF -- "$JELLY_API_KEY" "$W"; then fail "the API key is in a log or values file in $W"
+if grep -rqF -- "$API_KEY" "$W"; then fail "the API key is in a log or values file in $W"
 else pass "the API key is in no log or values file"; fi
 
 # ---------- result ----------

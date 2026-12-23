@@ -50,7 +50,6 @@ readonly MIN_K8S_MINOR=33
 readonly DOCS="https://docs.jellycloud.io"
 
 # GKE: Artifact Registry through Workload Identity
-readonly GAR_DEFAULT_SA="jellycloud-gar-reader"
 
 readonly GUID_RE='^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
 readonly DNS_LABEL_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
@@ -70,8 +69,7 @@ readonly E_ABORT=1 E_INPUT=2 E_ACCESS=3 E_PREREQ=4 E_INSTALL=5 E_TIMEOUT=6 E_CLO
 ACTION="install"
 CONTEXT=""
 PLATFORM=""
-API_KEY="${JELLY_API_KEY:-}"
-unset JELLY_API_KEY   # keep the key out of the environment of kubectl, helm, aws, gcloud
+API_KEY=""
 VERSION=""
 VALUES_FILE="jellycloud-values.yaml"
 ENV_NAME=""
@@ -157,7 +155,7 @@ Installs or upgrades the JellyCloud Operator on an existing Kubernetes cluster
 setup for AKS, EKS and GKE.
 
 Usage:
-  JELLY_API_KEY=<key> $0 --version <version> [options]   install / upgrade the Operator
+  $0 [--api-key <key>] [--version <version>] [options]   install / upgrade the Operator
   $0 --uninstall [options]                               disconnect the cluster from JellyCloud
 
 The installer checks the inputs and the cluster, then runs:
@@ -180,9 +178,9 @@ Values file (Helm values, common.tolerations):
                               workload=database:NoSchedule    dedicated:NoExecute:3600
 
 Operator (Helm chart):
-  --version VERSION         Supervisor chart version, for example 0.43.1 (required)
-  --api-key KEY             tenant API key (required). Prefer env JELLY_API_KEY: command-line
-                            arguments end up in the shell history. Asked (hidden) if missing.
+  --version VERSION         Supervisor chart version, for example 0.43.1 (default: the latest)
+  --api-key KEY             tenant API key (required). Asked (hidden) if missing: prefer that, as
+                            command-line arguments end up in the shell history.
 
 ClusterConfig (set after helm; a setting not given keeps its current value, '' removes it):
   --cluster-name NAME       cluster name in JellyCloud (default: the Operator's)
@@ -221,20 +219,20 @@ EKS: pull images from Amazon ECR
 
 GKE: pull images from Google Artifact Registry
   JellyCloud nodes pull as the service account jelly/jelly-node, through a GCP service account
-  (Workload Identity). Interactive runs ask for it when the ClusterConfig has none; an empty
-  answer skips the setup.
-  --gar-service-account SA  GCP service account, name or email. An existing one is bound to
-                            jelly/jelly-node as is. A new name is created in the cluster's project
-                            with roles/artifactregistry.reader (for example $GAR_DEFAULT_SA).
-                            '' removes it. A replaced or removed service account keeps its roles;
-                            the installer offers to remove its binding to jelly/jelly-node.
-  --gar-project ID          project the new service account may read from (default: cluster project)
+  (Workload Identity). Without one they do not pull from Artifact Registry. Interactive runs ask
+  for it when the ClusterConfig has none; an empty answer skips it.
+  --gar-service-account SA  an existing GCP service account, name or email, with
+                            roles/artifactregistry.reader (checked). If it is not bound to
+                            jelly/jelly-node yet, the installer asks to bind it. '' removes it.
+                            A replaced or removed service account keeps its roles; the installer
+                            offers to remove its binding to jelly/jelly-node.
+  --gar-project ID          project where it has roles/artifactregistry.reader (default: cluster project)
 
-AKS: clusters with several managed identities
-  By default JellyCloud nodes use the cluster's kubelet identity (the Operator sets it).
-  --aks-client-id GUID      client ID of a dedicated managed identity instead, for the whole cluster.
+AKS: managed identity of the JellyCloud nodes
+  By default they use the cluster's kubelet identity, from the node labels (the Operator sets it).
+  When the nodes have none, interactive runs ask for one.
+  --aks-client-id GUID      client ID of a managed identity, for the whole cluster.
                             '' removes the client ID from the ClusterConfig.
-                            Interactive runs ask for it on a new install.
 
 Exit codes:
   0 success                      4 prerequisites / pre-flight checks failed
@@ -352,11 +350,11 @@ apply_file() {
 }
 
 # ---------- inputs ----------
-# The tenant API key: --api-key, env JELLY_API_KEY, or a hidden prompt
+# The tenant API key: --api-key, or a hidden prompt
 read_api_key() {
   if [[ -z $API_KEY ]]; then
-    (( YES )) && die "The API key is required: set JELLY_API_KEY (or pass --api-key)"
-    tty_available || no_tty "Set JELLY_API_KEY (or pass --api-key)."
+    (( YES )) && die "The API key is required: pass --api-key"
+    tty_available || no_tty "Pass --api-key."
     {
       echo
       echo "Paste the tenant API key shown in the JellyCloud Console (Add > Add Cluster) and press Enter."
@@ -399,8 +397,8 @@ validate_options() {
   [[ $TIMEOUT =~ ^[0-9]+$ ]] && (( TIMEOUT > 0 )) || die "Invalid --timeout '$TIMEOUT' (seconds)"
   [[ $ACTION == uninstall ]] && return 0
 
-  [[ -n $VERSION ]] || die "--version is required: the Supervisor chart version shown in the JellyCloud Console, for example 0.43.1"
-  check_value --version "$VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
+  [[ $VERSION == latest ]] && VERSION=""
+  check_value --version "$VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1, or latest"
   check_value --rbac-version "$RBAC_VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
   check_value --env "$ENV_NAME" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
   check_value --minidev "$MINIDEV" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
@@ -900,7 +898,7 @@ read_values_file() {
   [[ -f $VALUES_FILE ]] || return 0
   values_render read.yaml "$TMP_DIR/file.txt" -f "$VALUES_FILE"
   if rv_get "$TMP_DIR/file.txt" apiKey >/dev/null; then
-    warn "$VALUES_FILE contains apiKey. Keep the API key out of files (use JELLY_API_KEY); the installer's key is used."
+    warn "$VALUES_FILE contains apiKey. Keep the API key out of files (use --api-key or the prompt); the installer's key is used."
   fi
   local n
   n=$(grep -c '^# T ' "$TMP_DIR/file.txt" || true)
@@ -991,13 +989,21 @@ tolerations_json() {
 }
 
 # ---------- install ----------
-# The chart version must exist
+# The chart version must exist. Without --version: the latest (stable) chart, whose version is then
+# used for every helm call of this run.
 check_chart() {
   local out
-  if ! out=$(helm show chart "$CHART" --version "$VERSION" 2>&1); then
-    fail "$E_PREREQ" "Cannot get the chart $CHART version $VERSION. Check the version (JellyCloud Console)
+  local -a pin=()
+  [[ -n $VERSION ]] && pin=(--version "$VERSION")
+  if ! out=$(helm show chart "$CHART" ${pin[@]+"${pin[@]}"} 2>&1); then
+    fail "$E_PREREQ" "Cannot get the chart $CHART ${VERSION:-(latest)}. Check the version (JellyCloud Console)
     and that this machine reaches registry-1.docker.io.
 $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 3 | sed 's/^/      /')"
+  fi
+  if [[ -z $VERSION ]]; then
+    VERSION=$(printf '%s\n' "$out" | sed -n 's/^version:[[:space:]]*//p' | head -n 1)
+    [[ $VERSION =~ $VERSION_RE ]] || fail "$E_PREREQ" "Cannot read the version of the latest chart $CHART"
+    log "Supervisor chart: latest version $VERSION"
   fi
 }
 
@@ -1243,30 +1249,71 @@ check_ecr_role() {
 }
 
 # ---------- AKS: managed identities ----------
-# The Operator sets spec.credentials.azure.clientID to the kubelet identity when it creates the
-# ClusterConfig. A dedicated managed identity replaces it for the whole cluster; '' removes it.
+# The Operator sets spec.credentials.azure.clientID to the kubelet identity, from the node label
+# kubernetes.azure.com/kubelet-identity-client-id, when it creates the ClusterConfig. When no node has
+# that label, the installer asks for a client ID; with az logged in, it can list the managed identities
+# of the nodes' resource group to choose from. '' removes it.
+readonly AKS_KUBELET_LABEL='kubernetes\.azure\.com/kubelet-identity-client-id'
 resolve_aks() {
   (( AKS_SET )) && return 0
   if [[ -n $CUR_AKS_ID ]]; then
     log "Azure: keeping the managed identity $CUR_AKS_ID (--aks-client-id changes it)"
     return 0
   fi
+  local kubelet
+  kubelet=$(k get nodes -o jsonpath="{.items[*].metadata.labels.$AKS_KUBELET_LABEL}" 2>/dev/null | awk '{print $1}' || true)
+  if [[ -n $kubelet ]]; then
+    log "Azure: JellyCloud nodes use the kubelet identity $kubelet (from the node labels)"
+    return 0
+  fi
   if (( YES || SKIP_CLOUD )); then
-    log "Azure: JellyCloud nodes use the kubelet identity (pass --aks-client-id for a dedicated identity)"
+    warn "Azure: no node has a kubelet identity label. Pass --aks-client-id to set the managed identity of the JellyCloud nodes."
     return 0
   fi
   echo
-  echo "JellyCloud nodes use the cluster's kubelet identity, or a dedicated managed identity."
-  echo "Its client ID is in the Azure Portal under Managed Identities > (identity) > Overview."
-  ask_into AKS_CLIENT_ID "Managed identity client ID (empty: use the kubelet identity): "
-  [[ -n $AKS_CLIENT_ID ]] || { log "Azure: JellyCloud nodes use the kubelet identity"; return 0; }
-  check_value "client ID" "$AKS_CLIENT_ID" "$GUID_RE" "expected the managed identity's client ID, a GUID"
+  echo "No node has a kubelet identity label (kubernetes.azure.com/kubelet-identity-client-id)."
+  echo "Enter the client ID of the managed identity the JellyCloud nodes should use. It is in the Azure"
+  echo "Portal under Managed Identities > (identity) > Overview (not the Object ID)."
+  aks_list_identities
+  while :; do
+    ask_into AKS_CLIENT_ID "Managed identity client ID${AKS_IDS:+ or number} (empty: skip): "
+    [[ -n $AKS_CLIENT_ID ]] || { log "Azure: no managed identity set"; return 0; }
+    if [[ -n $AKS_IDS && $AKS_CLIENT_ID =~ ^[0-9]+$ ]]; then
+      AKS_CLIENT_ID=$(printf '%s\n' "$AKS_IDS" | sed -n "${AKS_CLIENT_ID}p" | cut -f2)
+    fi
+    [[ $AKS_CLIENT_ID =~ $GUID_RE ]] && break
+    warn "Not a client ID (a GUID)${AKS_IDS:+ or a number from the list}"
+  done
   AKS_SET=1
 }
 
+# With az logged in, offer the managed identities of the nodes' resource group (MC_..., from the
+# nodes' providerID azure:///subscriptions/<id>/resourceGroups/<group>/...). AKS_IDS: "name<TAB>clientId" lines.
+AKS_IDS=""
+aks_list_identities() {
+  local pid sub group list i=0 name id
+  have az || return 0
+  pid=$(k get nodes -o jsonpath='{.items[0].spec.providerID}' 2>/dev/null || true)
+  [[ $pid =~ /subscriptions/([^/]+)/[Rr]esource[Gg]roups/([^/]+)/ ]] || return 0
+  sub=${BASH_REMATCH[1]} group=${BASH_REMATCH[2]}
+  az account show --subscription "$sub" >/dev/null 2>&1 || return 0
+  confirm "List the managed identities of resource group $group to choose from?" || return 0
+  list=$(az identity list --subscription "$sub" --resource-group "$group" \
+    --query '[].[name, clientId]' --output tsv 2>/dev/null || true)
+  if [[ -z $list ]]; then warn "No managed identities found in resource group $group"; return 0; fi
+  AKS_IDS=$list
+  while IFS=$'\t' read -r name id; do
+    i=$((i + 1))
+    printf '  %d) %s  %s\n' "$i" "$id" "$name"
+  done <<<"$list"
+}
+
 # ---------- GKE: Artifact Registry ----------
-# The service account comes from the option or an answer (empty: skip); the ClusterConfig keeps
-# the one it has. GAR_OLD is the one the cluster uses now, whose binding may need removing.
+# The user creates the GCP service account and grants it roles/artifactregistry.reader; the installer
+# only checks that. Its binding to jelly/jelly-node (Workload Identity) is checked too, and made when it
+# is missing and the user agrees. Then the service account is set in the ClusterConfig. Without a service
+# account nothing is set up: JellyCloud nodes do not pull from Artifact Registry.
+# GAR_OLD is the one the cluster uses now, whose binding may need removing.
 GAR_OLD=""
 resolve_gke() {
   GAR_OLD=$CUR_GAR_SA
@@ -1276,108 +1323,125 @@ resolve_gke() {
     log "Artifact Registry: keeping the service account $CUR_GAR_SA (--gar-service-account changes it)"
     return 0
   elif (( YES || SKIP_CLOUD )); then
-    log "Artifact Registry: skipped (pass --gar-service-account to configure it)"
+    log "Artifact Registry: not set up (pass --gar-service-account to pull images from it)"
     return 0
   else
     echo
-    echo "JellyCloud nodes pull from Artifact Registry as the service account $JELLY_NS/$NODE_KSA,"
-    echo "through a GCP service account (Workload Identity). An existing one is used as is; a new name"
-    echo "is created with roles/artifactregistry.reader (for example $GAR_DEFAULT_SA)."
-    ask_into GAR_SA "GCP service account, name or email (empty: skip): "
-    if [[ -z $GAR_SA ]]; then log "Artifact Registry: skipped"; return 0; fi
+    echo "JellyCloud nodes pull from Artifact Registry as the service account $JELLY_NS/$NODE_KSA, through a GCP"
+    echo "service account (Workload Identity). Create one and grant it read access first:"
+    echo "  gcloud projects add-iam-policy-binding ${GAR_PROJECT:-$GCP_PROJECT} \\"
+    echo "    --member=\"serviceAccount:<gcp-service-account-email>\" --role=\"roles/artifactregistry.reader\""
+    ask_into GAR_SA "GCP service account, name or email (empty: no Artifact Registry pulls): "
+    if [[ -z $GAR_SA ]]; then log "Artifact Registry: not set up"; return 0; fi
     check_value "service account" "$GAR_SA" "$GCP_SA_RE" "a service account name or email"
     GAR_SET=1 GAR_SRC=answer
   fi
   if [[ -n $GAR_SA && $GAR_SA != *@* ]]; then GAR_SA="${GAR_SA}@${GCP_PROJECT}.iam.gserviceaccount.com"; fi
-  if (( ! SKIP_CLOUD )) && [[ -n $GAR_SA || -n $GAR_OLD ]] && ! have gcloud; then
-    fail "$E_PREREQ" "gcloud is needed for the Artifact Registry setup: https://cloud.google.com/sdk/docs/install"
-  fi
   return 0
 }
 
-# Whether the setup has cloud calls to make: a service account to set up, or a previous one replaced
-gar_setup_needed() {
-  [[ -n $GAR_SRC ]] || return 1
-  [[ -n $GAR_SA || ( -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ) ]] || return 1
-  (( ! SKIP_CLOUD )) && have gcloud
+# The commands the user runs, or the installer runs for them (the binding), for the messages
+gar_reader_cmd() {
+  printf 'gcloud projects add-iam-policy-binding %s \\\n      --member="serviceAccount:%s" --role="roles/artifactregistry.reader"' \
+    "$GAR_PROJECT" "$GAR_SA"
+}
+gar_bind_cmd() {
+  printf 'gcloud iam service-accounts add-iam-policy-binding %s --project=%s \\\n      --role=roles/iam.workloadIdentityUser --member="%s"' \
+    "$GAR_SA" "$GAR_SA_PROJECT" "$GAR_MEMBER"
 }
 
-# Read-only checks before the summary, so that nothing is installed when the setup cannot run:
-# Workload Identity on the cluster, and the service account (exists: used as is; missing: created).
-GAR_POOL="" GAR_NEW=0
+# The IAM policy of a project or a service account as "role,member" lines
+iam_bindings() {
+  gcloud "$@" --flatten='bindings[].members' --format='csv[no-heading](bindings.role,bindings.members)' 2>&1
+}
+
+# Read-only checks before the summary, so that nothing is installed when the setup cannot be right:
+#   1. the service account exists                       (missing: stop)
+#   2. it has roles/artifactregistry.reader on the project (missing: stop, with the command to run)
+#   3. it is bound to jelly/jelly-node                   (missing: ask to bind it after the confirmation)
+# Without a working gcloud (not installed, not logged in, no access) the checks are skipped with a message.
+GAR_POOL="" GAR_MEMBER="" GAR_SA_PROJECT="" GAR_BIND=0 GAR_CHECKED=0
 check_gke_gar() {
-  gar_setup_needed || return 0
+  [[ -n $GAR_SRC ]] || return 0
+  [[ -n $GAR_SA || ( -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ) ]] || return 0
+  GAR_PROJECT=${GAR_PROJECT:-$GCP_PROJECT}
+  GAR_SA_PROJECT=${GAR_SA#*@}; GAR_SA_PROJECT=${GAR_SA_PROJECT%%.*}
+  GAR_POOL=$GCP_PROJECT.svc.id.goog
+  GAR_MEMBER="serviceAccount:${GAR_POOL}[${JELLY_NS}/${NODE_KSA}]"
+  local out
+  if (( SKIP_CLOUD )); then
+    log "Artifact Registry: ${GAR_SA:-$GAR_OLD} is not checked (--skip-cloud-setup)"
+    return 0
+  fi
+  if ! have gcloud || ! gcloud auth print-access-token >/dev/null 2>&1; then
+    gar_not_checked "gcloud is not installed or not logged in"
+    return 0
+  fi
   export CLOUDSDK_CORE_DISABLE_PROMPTS=1
-  GAR_POOL=$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" \
+  out=$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" \
     --project "$GCP_PROJECT" --format='value(workloadIdentityConfig.workloadPool)' 2>/dev/null || true)
-  if [[ -z $GAR_POOL && -n $GAR_SA ]]; then
+  if [[ -n $out ]]; then
+    GAR_POOL=$out GAR_MEMBER="serviceAccount:${out}[${JELLY_NS}/${NODE_KSA}]"
+  elif [[ -n $GAR_SA ]]; then
     warn "Workload Identity does not appear to be enabled on cluster $CLUSTER_NAME. Enable it with:
     gcloud container clusters update $CLUSTER_NAME --location $CLUSTER_LOCATION --project $GCP_PROJECT --workload-pool=$GCP_PROJECT.svc.id.goog"
     confirm "Continue anyway?" || fail "$E_ABORT" "Aborted"
   fi
-  GAR_POOL=${GAR_POOL:-$GCP_PROJECT.svc.id.goog}
+  GAR_CHECKED=1
   [[ -n $GAR_SA ]] || return 0
 
-  local sa_project=${GAR_SA#*@} out
-  sa_project=${sa_project%%.*}
-  GAR_PROJECT=${GAR_PROJECT:-$GCP_PROJECT}
-  if out=$(gcloud iam service-accounts describe "$GAR_SA" --project "$sa_project" --format='value(email)' 2>&1); then
-    GAR_NEW=0
-    log "Artifact Registry: using the existing service account $GAR_SA (it needs read access to your registries)"
-  elif [[ $out == *NOT_FOUND* ]]; then
-    [[ $sa_project == "$GCP_PROJECT" ]] || fail "$E_INPUT" "Service account $GAR_SA not found. Only a service account of the
-    cluster's project ($GCP_PROJECT) is created; one of another project must exist."
-    GAR_NEW=1
-    log "Artifact Registry: the service account $GAR_SA will be created, with roles/artifactregistry.reader on $GAR_PROJECT"
+  # 1. exists
+  if ! out=$(gcloud iam service-accounts describe "$GAR_SA" --project "$GAR_SA_PROJECT" --format='value(email)' 2>&1); then
+    [[ $out == *NOT_FOUND* ]] && fail "$E_INPUT" "Service account $GAR_SA not found. Create it first, or pass another one."
+    gar_not_checked "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 1)"
+    return 0
+  fi
+  # 2. roles/artifactregistry.reader on the project
+  if ! out=$(iam_bindings projects get-iam-policy "$GAR_PROJECT"); then
+    gar_not_checked "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 1)"
+    return 0
+  fi
+  if ! printf '%s\n' "$out" | grep -qFx "roles/artifactregistry.reader,serviceAccount:$GAR_SA"; then
+    fail "$E_INPUT" "$GAR_SA does not have roles/artifactregistry.reader on project $GAR_PROJECT. Grant it:
+      $(gar_reader_cmd)
+    Registries in another project: pass --gar-project <project>."
+  fi
+  ok "Artifact Registry: $GAR_SA has roles/artifactregistry.reader on project $GAR_PROJECT"
+  # 3. bound to jelly/jelly-node
+  out=$(iam_bindings iam service-accounts get-iam-policy "$GAR_SA" --project "$GAR_SA_PROJECT" || true)
+  if printf '%s\n' "$out" | grep -qFx "roles/iam.workloadIdentityUser,$GAR_MEMBER"; then
+    ok "Artifact Registry: $GAR_SA is bound to $JELLY_NS/$NODE_KSA"
+    return 0
+  fi
+  echo
+  echo "$GAR_SA is not bound to $JELLY_NS/$NODE_KSA yet. The installer can run:"
+  echo "    $(gar_bind_cmd)"
+  if confirm "Run it (after the summary)?"; then
+    GAR_BIND=1
   else
-    fail "$E_CLOUD" "Cannot read the service account $GAR_SA:
-    $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 2)
-    Check your gcloud login (gcloud auth login) and your access to project $sa_project."
+    warn "JellyCloud nodes cannot pull from Artifact Registry until $GAR_SA is bound to $JELLY_NS/$NODE_KSA. Run:
+      $(gar_bind_cmd)"
   fi
 }
 
-# Same steps as the manual setup in the docs, run after the confirmation and before helm (the binding
-# does not need jelly/jelly-node to exist yet):
-#   1. create the GCP service account        (new service account only)
-#   2. grant roles/artifactregistry.reader   (new service account only)
-#   3. bind it to jelly/jelly-node with roles/iam.workloadIdentityUser
-#   4. register it in the ClusterConfig (spec.credentials.gcp.serviceAccount): after helm
-# A replaced or removed service account keeps its roles; its binding to jelly/jelly-node is removed on request.
+gar_not_checked() {
+  warn "The service account ${GAR_SA:-$GAR_OLD} cannot be checked ($1).
+    Make sure it has roles/artifactregistry.reader and is bound to $JELLY_NS/$NODE_KSA:
+      $(gar_reader_cmd)
+      $(gar_bind_cmd)"
+}
+
+# After the confirmation, before helm: the binding the user agreed to, and the removal of the previous
+# service account's binding (it keeps its roles: it may serve others).
 setup_gke_gar() {
-  if [[ -n $GAR_SRC ]] && (( SKIP_CLOUD )); then
-    log "Artifact Registry: no cloud calls (--skip-cloud-setup), the Workload Identity binding is not checked"
-    return 0
-  fi
-  if [[ -n $GAR_SRC && -n ${GAR_SA:-$GAR_OLD} ]] && ! have gcloud; then
-    warn "gcloud not found: the Workload Identity binding of ${GAR_SA:-$GAR_OLD} is not checked"
-    return 0
-  fi
-  gar_setup_needed || return 0
+  (( GAR_CHECKED )) || return 0
+  [[ -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ]] && remove_old_gar_binding "$GAR_MEMBER"
+  (( GAR_BIND )) || return 0
   step "GKE: Artifact Registry access for JellyCloud nodes"
-  local email=$GAR_SA sa_project member="serviceAccount:${GAR_POOL}[${JELLY_NS}/${NODE_KSA}]"
-
-  [[ -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ]] && remove_old_gar_binding "$member"
-  [[ -n $GAR_SA ]] || return 0
-
-  sa_project=${email#*@}; sa_project=${sa_project%%.*}
-  # Existing service account: steps 3 and 4 only. Its registry access is the user's to manage.
-  if (( GAR_NEW )); then
-    run gcloud iam service-accounts create "${email%%@*}" --project "$GCP_PROJECT" \
-      --display-name "JellyCloud image pulls" --description "Managed by JellyCloud" >/dev/null \
-      || die "Could not create service account $email"
-    done_step "Service account created: $email"
-    if run gcloud projects add-iam-policy-binding "$GAR_PROJECT" --member "serviceAccount:$email" \
-        --role roles/artifactregistry.reader --condition=None --quiet >/dev/null; then
-      done_step "roles/artifactregistry.reader granted on project $GAR_PROJECT"
-    else
-      warn "Could not grant roles/artifactregistry.reader on $GAR_PROJECT. Make sure $email can read your registries."
-    fi
-  fi
-
-  run gcloud iam service-accounts add-iam-policy-binding "$email" --project "$sa_project" \
-    --role roles/iam.workloadIdentityUser --member "$member" --condition=None --quiet >/dev/null \
-    || die "Could not bind $email to the Kubernetes service account $JELLY_NS/$NODE_KSA"
-  done_step "Artifact Registry pulls via Workload Identity: $email"
+  run gcloud iam service-accounts add-iam-policy-binding "$GAR_SA" --project "$GAR_SA_PROJECT" \
+    --role roles/iam.workloadIdentityUser --member "$GAR_MEMBER" --condition=None --quiet >/dev/null \
+    || die "Could not bind $GAR_SA to the Kubernetes service account $JELLY_NS/$NODE_KSA"
+  done_step "Artifact Registry pulls via Workload Identity: $GAR_SA bound to $JELLY_NS/$NODE_KSA"
 }
 
 # The previous service account keeps its roles (it may serve others): only its binding to jelly/jelly-node goes
@@ -1455,14 +1519,9 @@ parse_args() {
       -v|--verbose) VERBOSE=1; shift ;;
       --ignore-checks) IGNORE_CHECKS=1; shift ;;
       -h|--help) usage; exit 0 ;;
-      --helm-command) die "--helm-command was removed. Pass the values instead:
-    JELLY_API_KEY=<key> $0 --version <version> [--env <env>]" ;;
       *) usage >&2; die "Unknown argument: $1" ;;
     esac
   done
-  if [[ -n ${JELLY_HELM_COMMAND:-} ]]; then
-    die "JELLY_HELM_COMMAND is no longer supported. Set JELLY_API_KEY and pass --version (see --help)."
-  fi
   return 0
 }
 
