@@ -65,8 +65,7 @@ works with plain `helm`, for example in CI or GitOps. See [Values file](#values-
    [GKE: Artifact Registry](#gke-artifact-registry)), before helm.
 3. **Installs the Operator** with `helm upgrade --install … [-f <values file>] --wait`:
    - New installs go to the namespace of the `kubectl` context (`default` if it has none).
-   - If the release already exists, the installer upgrades it **in its current namespace**, and keeps its
-     environment (`env`) unless `--env` or the values file gives one.
+   - If the release already exists, the installer upgrades it **in its current namespace**.
    - A cluster that runs in selective mode **stays in selective mode**.
 
    When helm has finished and there are settings to set, it waits until the Operator has created the
@@ -296,7 +295,6 @@ Options marked *clearable* accept `''`: it removes the setting from the `Cluster
 | `--version V` | **Required.** Supervisor chart version, as shown in the Console |
 | `--api-key KEY` | Tenant API key. Prefer `JELLY_API_KEY`, or let an interactive run ask for it (hidden input), because arguments end up in the shell history. See [API key](#api-key). |
 | `-f`, `--values FILE` | Values file with the tolerations (default: `jellycloud-values.yaml`). Written when tolerations are needed. If it exists, interactive runs ask whether to use it as is or to generate its tolerations again. |
-| `--env NAME` | JellyCloud environment (default: the values file, else the installed release, else `prod`) |
 | `--toleration SPEC` | Toleration for the Operator pods, repeatable. See [Taints](#taints). |
 | `--context NAME` | kubectl context (default: current). For another kubeconfig file, set `KUBECONFIG`. |
 | `--platform eks\|gke\|aks\|other` | Skip detection. `aws`, `gcp` and `azure` are accepted for `eks`, `gke` and `aks`. |
