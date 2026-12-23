@@ -22,14 +22,15 @@ Getting started usually takes two steps. You can do them in either order.
 ### 1. Connect a cluster
 
 In the [JellyCloud Console](https://console.jellycloud.io), click **Add > Add Cluster**. The Console shows
-your tenant API key and the Operator version. Run the installer against your cluster with them:
+your tenant API key and the Operator version. Run the installer against your cluster:
 
 ```bash
-JELLY_API_KEY='<api-key>' bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
+bash <(curl -fsSL https://get.jellycloud.io/cluster/install.sh) --version <version>
 ```
 
-Without `JELLY_API_KEY`, the installer asks for the key, and the input is hidden. Add `-y` to run it
-without questions, for example from Terraform or CI.
+The installer asks for the API key; paste it, the input is hidden. To run it without questions, for example
+from Terraform or CI, add `-y` and `--api-key` (see
+[API key](cluster/README.md#api-key) for keeping the key out of the shell history).
 
 The installer detects whether the cluster is AKS, EKS or GKE. It checks that the cluster is
 supported, installs the Operator, waits until it is ready, and offers the optional setup for
@@ -74,10 +75,10 @@ with an API key or token in the Console. See [Cloud Providers](https://docs.jell
   ```
 - **Prefer `bash <(curl ...)` over `curl ... | bash`.** The scripts ask questions, and with a pipe the
   script itself occupies standard input. Started with `sh`, a script restarts itself under bash.
-- **Keep secrets out of your history.** Pass your tenant API key in the `JELLY_API_KEY` environment
-  variable or at the installer's prompt, not with `--api-key`, because command-line arguments end up in
-  the shell history. The installer never prints the key, and it passes the key to Helm through a
-  private temporary values file instead of the command line.
+- **Keep secrets out of your history.** Enter your tenant API key at the installer's prompt. With
+  `--api-key`, the command line ends up in the shell history: remove it after the run, or pass the key
+  from a variable (`--api-key "$JELLY_KEY"`). The installer never prints the key, and it passes the key to
+  Helm through a private temporary values file instead of the command line.
 - **Rerunning is safe.** All scripts are idempotent: they detect what already exists and only add
   what is missing. The cluster installer and the AWS and Azure scripts also have an option to undo
   their changes (`--uninstall` or `--offboard`).
@@ -101,7 +102,7 @@ onboarding/
 
 | Script | Tools | Shell |
 |---|---|---|
-| `cluster/install.sh` | `kubectl`, `helm` 3.8+ (OCI support), plus `aws` for EKS IRSA setup or `gcloud` for GKE Artifact Registry setup | bash 3.2+ (macOS default works) |
+| `cluster/install.sh` | `kubectl`, `helm` 3.8+ (OCI support), plus `gcloud` for GKE Artifact Registry setup | bash 3.2+ (macOS default works) |
 | `onboarding/aws/onboard.sh` | AWS CLI v2 | bash 3.2+ |
 | `onboarding/azure/onboard.sh` | Azure CLI | bash 3.2+ |
 | `onboarding/gcp/onboard.sh` | `gcloud`, `curl` | bash 3.2+ (Google Cloud Shell recommended) |

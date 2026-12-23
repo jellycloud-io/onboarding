@@ -2,15 +2,21 @@
 # JellyCloud Operator installer
 #
 # Installs or upgrades the JellyCloud Operator (Supervisor Helm chart) on an
-# existing Kubernetes cluster, then applies the platform-specific setup for
-# AKS, EKS or GKE. Safe to run again: every step is idempotent.
+# existing Kubernetes cluster:
+#   1. checks the inputs, asks for what is missing and determines the platform
+#   2. checks the node taints and, when they keep the JellyCloud pods off, writes the
+#      tolerations to the Helm values file (jellycloud-values.yaml, common.tolerations)
+#   3. runs helm --wait; the Operator creates the default ClusterConfig
+#   4. updates the ClusterConfig with the settings given (cluster name, scheduling mode,
+#      ECR role, GCP service account, Azure client ID) and runs the GKE setup
+# Safe to run again.
 #
 # Docs: https://docs.jellycloud.io/configuration/cluster-setup
 #
 # Every input is a parameter, so it runs headless (-y) from IaC or CI. Exit codes:
 #   0 success                      4 prerequisites / pre-flight checks failed
 #   1 aborted or unexpected error  5 Operator install or configuration failed
-#   2 invalid or missing input     6 the Operator did not become ready in time
+#   2 invalid or missing input     6 no ClusterConfig in time
 #   3 cannot access the cluster    7 platform (cloud) setup failed
 #
 # Compatible with bash 3.2+ (macOS default shell) and Linux.
@@ -41,29 +47,9 @@ readonly NODE_KSA="jelly-node"
 readonly CC_KIND="clusterconfig.controller.jellycloud.io"
 readonly CC_NAME="cluster-config"
 readonly MIN_K8S_MINOR=33
-readonly MANAGED_BY_KEY="app.kubernetes.io/managed-by"
-readonly MANAGED_BY_VAL="jellycloud-installer"
 readonly DOCS="https://docs.jellycloud.io"
 
-# EKS: ECR pull-secret refresher (docs: configuration/cluster-setup#eks)
-readonly ECR_REFRESHER_SA="registry-refresher"
-readonly ECR_PULL_SECRET="ecr-pull"
-readonly ECR_CREDS_SECRET="aws-ecr-creds"
-readonly ECR_CRONJOB="ecr-token-refresh"
-readonly AWS_CLI_IMAGE="amazon/aws-cli:2.17.0@sha256:643507c10ada7964ca6157b3d799f030b90577643da9955d319a77399ed80d73"
-readonly KUBECTL_IMAGE="alpine/k8s:1.35.9@sha256:b9cb6db0091a2327c0a56ecda69d37fa830c7a96ea669e7382b3ee778aa07a24"
-
 # GKE: Artifact Registry through Workload Identity
-readonly GAR_DEFAULT_SA="jellycloud-gar-reader"
-
-# AKS: managed identity selection label
-readonly AKS_CLIENT_ID_LABEL="azure.jellycloud.io/client-id"   # deprecated, replaced by WorkloadConfig
-readonly WC_KIND="workloadconfig.controller.jellycloud.io"
-readonly WC_API="controller.jellycloud.io/v1alpha1"
-readonly AKS_WC_NAME="jellycloud-azure-identity"
-
-# Pod scheduling mode (replaces the deprecated label schedule.jellycloud.io/mode)
-readonly SCHED_MODE_ANNOTATION="scheduling.jellycloud.io/mode"
 
 readonly GUID_RE='^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
 readonly DNS_LABEL_RE='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
@@ -72,7 +58,9 @@ readonly HELM_VALUE_RE='^[A-Za-z0-9._-]+$'
 readonly API_KEY_RE='^[[:graph:]]{8,}$'
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
 readonly GCP_ID_RE='^[a-z0-9][a-z0-9.:-]*$'
+readonly ROLE_ARN_RE='^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+'
 readonly GCP_SA_RE='^[a-z0-9][a-z0-9-]*(@[a-z0-9.:-]+)?$'
+readonly TAINT_KEY_RE='^[A-Za-z0-9./_-]*$'
 
 # Exit codes (see the header)
 readonly E_ABORT=1 E_INPUT=2 E_ACCESS=3 E_PREREQ=4 E_INSTALL=5 E_TIMEOUT=6 E_CLOUD=7
@@ -81,32 +69,32 @@ readonly E_ABORT=1 E_INPUT=2 E_ACCESS=3 E_PREREQ=4 E_INSTALL=5 E_TIMEOUT=6 E_CLO
 ACTION="install"
 CONTEXT=""
 PLATFORM=""
-API_KEY="${JELLY_API_KEY:-}"
-unset JELLY_API_KEY   # keep the key out of the environment of kubectl, helm, aws, gcloud
+API_KEY=""
 VERSION=""
+VALUES_FILE="jellycloud-values.yaml"
 ENV_NAME=""
-MINIDEV=""
+MINIDEV=""         # internal: JellyCloud mini dev environment (helm value minidev)
 NAMESPACES=""
 SEAMLESS=0
 RBAC_VERSION=""
 SCHED_MODE=""
 CLUSTER_NAME=""
+CLUSTER_NAME_OPT=0
 CLUSTER_LOCATION=""
 GCP_PROJECT=""
-ECR_MODE=""
-ECR_NAMESPACES=""
-ECR_SERVICE_ACCOUNT="default"
-ECR_REGION=""
-ECR_ROLE_ARN=""
-GAR_SA=""
+# ClusterConfig settings that "" removes: *_SET=1 when given (option or answer). GAR_SRC: option | answer
+ECR_ROLE_ARN="" ECR_SET=0
+GAR_SA="" GAR_SET=0 GAR_SRC=""
 GAR_PROJECT=""
-AKS_CLIENT_ID=""
-AKS_NAMESPACES=""
+AKS_CLIENT_ID="" AKS_SET=0
+TOL_SPECS=()   # --toleration values
+TOL_SET=0
 SKIP_CLOUD=0
 TIMEOUT=600
 YES=0
 DRY_RUN=0
-FORCE=0
+VERBOSE=0        # helm commands that change the cluster run with --debug
+IGNORE_CHECKS=0  # continue when a blocking pre-flight check fails
 # Platform-specific options given on the command line, to reject them on another platform
 ECR_OPTS=""
 GAR_OPTS=""
@@ -116,19 +104,21 @@ AKS_OPTS=""
 readonly RELEASE="$DEFAULT_RELEASE"
 readonly CHART="$SUPERVISOR_CHART"
 HELM_NS=""
-ENV_SOURCE=""
-MINIDEV_SOURCE=""
 EXIT_CODE=$E_INPUT   # exit code of die(), set per phase in main()
 K8S_VERSION=""
 K8S_MINOR=0
 SERVER_URL=""
 AUTH_CMD=""
-NODE_CLOUD=""
-EXISTING_NS=""
+EXISTING_NS="" EXISTING_STATUS=""
 EXISTING_CHART=""
 PLATFORM_SOURCE=""
 TMP_DIR=""
-SUMMARY=()
+VCHART=""          # local chart that reads and merges values files (helm template, no cluster access)
+OVR=()             # tolerations set by this run: helm --set-json arguments, written to the values file
+WRITE_VALUES=0     # write the values file: tolerations given, accepted or generated again
+NAMESPACED=""      # security.namespaced for helm: true | false | "" (the values file or the chart default)
+# The credentials of the ClusterConfig before this run (upgrades): kept unless an option changes them
+CUR_ROLE_ARN="" CUR_GAR_SA="" CUR_AKS_ID=""
 
 # ---------- output ----------
 if [[ -t 2 ]]; then
@@ -146,7 +136,7 @@ step() { printf '\n%s==> %s%s\n' "$C_B" "$*" "$C_0"; }
 done_step() {
   local m="$*"
   (( DRY_RUN )) && m="[dry-run] $m"
-  SUMMARY+=("$m"); ok "$m"
+  ok "$m"
 }
 
 # Never print the tenant API key
@@ -165,34 +155,52 @@ Installs or upgrades the JellyCloud Operator on an existing Kubernetes cluster
 setup for AKS, EKS and GKE.
 
 Usage:
-  JELLY_API_KEY=<key> $0 --version <version> [options]   install / upgrade the Operator
+  $0 [--api-key <key>] [--version <version>] [options]   install / upgrade the Operator
   $0 --uninstall [options]                               disconnect the cluster from JellyCloud
 
-The installer runs:
-  helm upgrade --install $DEFAULT_RELEASE $SUPERVISOR_CHART --set apiKey=<key> --version <version>
-  with the values below. The JellyCloud Console (Add > Add Cluster) shows the command
-  with your API key and the current version.
+The installer checks the inputs and the cluster, then runs:
+  helm upgrade --install $DEFAULT_RELEASE $SUPERVISOR_CHART --version <version> \\
+    [-f <values file>] --set apiKey=<key> [--set env=<env>]
+and, once the Operator has created the ClusterConfig, sets the given settings in it.
+The JellyCloud Console (Add > Add Cluster) shows the command with your API key and the
+current version.
+
+Values file (Helm values, common.tolerations):
+  -f, --values FILE         Helm values file (default: $VALUES_FILE). The installer writes it
+                            when node taints keep the JellyCloud pods off and you accept the
+                            tolerations it suggests (or pass --toleration). Use the same file with
+                            plain helm (CI, GitOps). It never holds the API key.
+                            File exists: interactive runs ask whether to use it as is or to check
+                            the node taints and generate its tolerations again; -y uses it as is.
+  --toleration SPEC         let the JellyCloud pods run on nodes with this taint. Repeat it for
+                            several taints; they replace the tolerations of the values file
+                            ('' clears them). SPEC: KEY[=VALUE][:EFFECT[:SECONDS]], for example
+                              workload=database:NoSchedule    dedicated:NoExecute:3600
 
 Operator (Helm chart):
-  --version VERSION         Supervisor chart version, for example 0.43.1 (required)
-  --api-key KEY             tenant API key (required). Prefer env JELLY_API_KEY: command-line
-                            arguments end up in the shell history. Asked (hidden) if missing.
-  --env NAME                JellyCloud environment (default: the chart's, or the installed value)
-  --minidev NAME            JellyCloud mini dev environment (default: the installed value)
+  --version VERSION         Supervisor chart version, for example 0.43.1 (default: the latest)
+  --api-key KEY             tenant API key (required). Asked (hidden) if missing: prefer that, as
+                            command-line arguments end up in the shell history.
+
+ClusterConfig (set after helm; a setting not given keeps its current value, '' removes it):
+  --cluster-name NAME       cluster name in JellyCloud (default: the Operator's)
+  --scheduling-mode MODE    cluster-wide default: allowed | forbidden
 
 General options:
   --context NAME            kubectl context to use (default: current context). To use another
                             kubeconfig file, set KUBECONFIG.
-  --platform NAME           aks | eks | gke | other (default: auto-detect)
-  --cluster-name NAME       cluster name in JellyCloud (default: detected from the context)
+  --platform NAME           eks (or aws) | gke (or gcp) | aks (or azure) | other
+                            (default: detected from the nodes' providerID or labels)
   --cluster-location LOC    EKS region / GKE region or zone, for the cloud API calls (default: detected)
   --project ID              GKE: GCP project of the cluster (default: detected)
-  --timeout SECONDS         how long to wait for the Operator to become ready (default: $TIMEOUT)
-  --skip-cloud-setup        install the Operator only, skip the platform-specific steps
-  -y, --yes                 non-interactive: no questions, optional steps run only when
-                            their options are given
-  --dry-run                 show what would be changed, change nothing
-  --force                   continue even if a blocking pre-flight check fails
+  --timeout SECONDS         how long to wait for helm, then for the ClusterConfig (default: $TIMEOUT)
+  --skip-cloud-setup        ask nothing about the platform and make no cloud calls (EKS role check,
+                            GKE setup)
+  -y, --yes                 non-interactive: no questions, settings come from the options only
+  --dry-run                 run the checks and write the values file (when needed), but change
+                            nothing in the cluster or the cloud: the commands are only shown
+  --ignore-checks           continue even if a blocking pre-flight check fails
+  -v, --verbose             run the helm commands with --debug (the API key is hidden in the output)
   -h, --help                show this help
 
 Access and policies:
@@ -200,38 +208,36 @@ Access and policies:
                             Always pass the COMPLETE list, omitted namespaces lose access.
   --seamless                switch a cluster in selective mode back to cluster-wide access
   --rbac-version VERSION    version of the namespaced-rbac chart (default: Supervisor version)
-  --scheduling-mode MODE    cluster-wide default: allowed | forbidden
 
 EKS: pull images from Amazon ECR
-  --ecr-mode MODE           jelly-node (recommended): JellyCloud nodes get ECR credentials
-                            through the jelly/jelly-node service account (IRSA), cluster-wide.
-                            cronjob: a CronJob per namespace refreshes an 'ecr-pull' secret.
-                            Default: jelly-node, or cronjob when --ecr-namespaces is given.
-  --ecr-role-arn ARN        existing IAM role (default: the installer creates
-                            jellycloud-ecr-<cluster> with AmazonEC2ContainerRegistryReadOnly,
-                            trusted by the jelly-node or refresher service accounts)
-
-  cronjob mode only:
-  --ecr-namespaces A,B,...  workload namespaces that pull images from ECR
-  --ecr-service-account SA  service account to attach the pull secret to (default: default)
-  --ecr-region REGION       ECR region (default: cluster region)
-                            Set AWS_ECR_ACCESS_KEY_ID / AWS_ECR_SECRET_ACCESS_KEY to use a
-                            static access key instead of IRSA.
+  JellyCloud nodes pull from ECR in every namespace as the service account jelly/jelly-node.
+  By default they use the cluster's existing IAM roles.
+  --ecr-role-arn ARN        an existing IAM role instead (IRSA). It must trust jelly/jelly-node and
+                            allow ECR reads; the installer checks that it exists. '' goes back to
+                            the existing roles.
+                            Interactive runs ask for it when the ClusterConfig has none.
 
 GKE: pull images from Google Artifact Registry
-  --gar-service-account SA  GCP service account (email or name) used by JellyCloud nodes
-                            (default: $GAR_DEFAULT_SA, created if missing)
-  --gar-project ID          project that hosts the registries (default: cluster project)
+  JellyCloud nodes pull as the service account jelly/jelly-node, through a GCP service account
+  (Workload Identity). Without one they do not pull from Artifact Registry. Interactive runs ask
+  for it when the ClusterConfig has none; an empty answer skips it.
+  --gar-service-account SA  an existing GCP service account, name or email, with
+                            roles/artifactregistry.reader (checked). If it is not bound to
+                            jelly/jelly-node yet, the installer asks to bind it. '' removes it.
+                            A replaced or removed service account keeps its roles; the installer
+                            offers to remove its binding to jelly/jelly-node.
+  --gar-project ID          project where it has roles/artifactregistry.reader (default: cluster project)
 
-AKS: clusters with several managed identities
-  --aks-client-id GUID      client ID of the managed identity JellyCloud should use.
-                            Without --aks-namespaces: for the whole cluster (ClusterConfig)
-  --aks-namespaces A,B,...  use it only in these namespaces (a WorkloadConfig in each)
+AKS: managed identity of the JellyCloud nodes
+  By default they use the cluster's kubelet identity, from the node labels (the Operator sets it).
+  When the nodes have none, interactive runs ask for one.
+  --aks-client-id GUID      client ID of a managed identity, for the whole cluster.
+                            '' removes the client ID from the ClusterConfig.
 
 Exit codes:
   0 success                      4 prerequisites / pre-flight checks failed
   1 aborted or unexpected error  5 Operator install or configuration failed
-  2 invalid or missing input     6 the Operator did not become ready in time
+  2 invalid or missing input     6 no ClusterConfig in time
   3 cannot access the cluster    7 platform (cloud) setup failed
 
 Docs: $DOCS/configuration/cluster-setup
@@ -240,11 +246,18 @@ EOF
 
 # ---------- small helpers ----------
 need_arg() { [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "Option $1 requires a value (see --help)"; }
+# Like need_arg, but '' is a value: it clears the setting
+need_value() { [[ $# -ge 2 && "$2" != -* ]] || die "Option $1 requires a value, or '' to clear it (see --help)"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 k() { kubectl --context "$CONTEXT" "$@"; }
 h() { helm --kube-context "$CONTEXT" "$@"; }
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
 lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+# A JSON string, or null for "" (a merge patch removes the field)
+json_or_null() {
+  if [[ -z $1 ]]; then printf 'null'; return 0; fi
+  printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
 
 # Split "a, b,c" into lines "a" "b" "c"
 split_list() { printf '%s' "$1" | tr ',' '\n' | while IFS= read -r x || [[ -n $x ]]; do x=$(trim "$x"); [[ -n $x ]] && printf '%s\n' "$x"; done; }
@@ -263,6 +276,15 @@ ask() {
   printf '%s' "$v"
 }
 
+# ask_into VAR PROMPT: the trimmed answer in VAR. Runs in the current shell, so a missing
+# terminal stops the installer (inside $(...) only the subshell would exit).
+ask_into() {
+  local v
+  tty_available || no_tty
+  read -rp "$2" v </dev/tty || fail "$E_INPUT" "Could not read the answer"
+  printf -v "$1" '%s' "$(trim "$v")"
+}
+
 confirm() {
   (( YES )) && return 0
   tty_available || no_tty
@@ -276,12 +298,42 @@ run() {
     k) shown="kubectl ${shown#k }" ;;
     h) shown="helm ${shown#h }" ;;
   esac
+  # --verbose: helm --debug. Its output has the values and the rendered Secret, so the key is hidden there.
+  local debug=0
+  if (( VERBOSE )) && [[ $1 == h ]]; then debug=1; set -- "$@" --debug; shown+=" --debug"; fi
   if (( DRY_RUN )); then
     printf '%s[dry-run]%s %s\n' "$C_Y" "$C_0" "$(mask "$shown")" >&2
     return 0
   fi
   printf '%s  + %s%s\n' "$C_D" "$(mask "$shown")" "$C_0" >&2
+  if (( debug )); then
+    "$@" 2>&1 | redact >&2
+    return "${PIPESTATUS[0]}"
+  fi
   "$@"
+}
+
+# Hide the API key in command output: the key as is and base64 encoded, and any apiKey / API_KEY value.
+# awk reads the key from a private file, to keep it out of the process list and the environment.
+redact() {
+  local f="$TMP_DIR/redact.txt"
+  if [[ ! -f $f ]]; then
+    ( umask 077; { printf '%s\n' "$API_KEY"; printf '%s' "$API_KEY" | base64 | tr -d '\n'; echo; } >"$f" )
+  fi
+  awk -v f="$f" '
+    BEGIN { getline k < f; getline b < f; close(f) }
+    function hide(line, s,   i) {
+      if (length(s) < 8) return line
+      while ((i = index(line, s)) > 0) line = substr(line, 1, i - 1) "****" substr(line, i + length(s))
+      return line
+    }
+    {
+      line = $0
+      if (match(line, /^[[:space:]]*"?(apiKey|API_KEY)"?:[[:space:]]*/) && RLENGTH < length(line)) {
+        line = substr(line, 1, RLENGTH) "****"
+      }
+      print hide(hide(line, k), b)
+    }'
 }
 
 # Apply a manifest file; in dry-run mode only print it
@@ -298,11 +350,11 @@ apply_file() {
 }
 
 # ---------- inputs ----------
-# The tenant API key: --api-key, env JELLY_API_KEY, or a hidden prompt
+# The tenant API key: --api-key, or a hidden prompt
 read_api_key() {
   if [[ -z $API_KEY ]]; then
-    (( YES )) && die "The API key is required: set JELLY_API_KEY (or pass --api-key)"
-    tty_available || no_tty "Set JELLY_API_KEY (or pass --api-key)."
+    (( YES )) && die "The API key is required: pass --api-key"
+    tty_available || no_tty "Pass --api-key."
     {
       echo
       echo "Paste the tenant API key shown in the JellyCloud Console (Add > Add Cluster) and press Enter."
@@ -333,14 +385,20 @@ check_value() {
 
 # Every check that needs no cluster access, before anything is changed
 validate_options() {
-  case $PLATFORM in ""|aks|eks|gke|other) ;; *) die "Invalid --platform '$PLATFORM' (aks, eks, gke or other)" ;; esac
+  case $PLATFORM in
+    "") ;;
+    eks|aws) PLATFORM=eks ;;
+    gke|gcp) PLATFORM=gke ;;
+    aks|azure) PLATFORM=aks ;;
+    other) ;;
+    *) die "Invalid --platform '$PLATFORM' (eks or aws, gke or gcp, aks or azure, other)" ;;
+  esac
   case $SCHED_MODE in ""|allowed|forbidden) ;; *) die "Invalid --scheduling-mode '$SCHED_MODE' (allowed or forbidden)" ;; esac
-  case $ECR_MODE in ""|jelly-node|cronjob) ;; *) die "Invalid --ecr-mode '$ECR_MODE' (jelly-node or cronjob)" ;; esac
   [[ $TIMEOUT =~ ^[0-9]+$ ]] && (( TIMEOUT > 0 )) || die "Invalid --timeout '$TIMEOUT' (seconds)"
   [[ $ACTION == uninstall ]] && return 0
 
-  [[ -n $VERSION ]] || die "--version is required: the Supervisor chart version shown in the JellyCloud Console, for example 0.43.1"
-  check_value --version "$VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
+  [[ $VERSION == latest ]] && VERSION=""
+  check_value --version "$VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1, or latest"
   check_value --rbac-version "$RBAC_VERSION" "$VERSION_RE" "expected a chart version such as 0.43.1"
   check_value --env "$ENV_NAME" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
   check_value --minidev "$MINIDEV" "$HELM_VALUE_RE" "letters, digits, '.', '_' and '-' only"
@@ -349,36 +407,15 @@ validate_options() {
   check_value --project "$GCP_PROJECT" "$GCP_ID_RE" "a GCP project ID"
   check_value --gar-project "$GAR_PROJECT" "$GCP_ID_RE" "a GCP project ID"
   check_value --gar-service-account "$GAR_SA" "$GCP_SA_RE" "a service account name or email"
-  check_value --ecr-region "$ECR_REGION" '^[a-z0-9-]+$' "a region such as us-east-1"
-  check_value --ecr-service-account "$ECR_SERVICE_ACCOUNT" '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$' "a service account name"
-  check_value --ecr-role-arn "$ECR_ROLE_ARN" '^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+' "expected arn:aws:iam::<account>:role/<name>"
+  check_value --ecr-role-arn "$ECR_ROLE_ARN" "$ROLE_ARN_RE" "expected arn:aws:iam::<account>:role/<name>"
   check_value --aks-client-id "$AKS_CLIENT_ID" "$GUID_RE" "expected the managed identity's client ID, a GUID"
 
   [[ -z $NAMESPACES ]] || NAMESPACES=$(join_list "$NAMESPACES")
-  [[ -z $ECR_NAMESPACES ]] || ECR_NAMESPACES=$(join_list "$ECR_NAMESPACES")
-  [[ -z $AKS_NAMESPACES ]] || AKS_NAMESPACES=$(join_list "$AKS_NAMESPACES")
   check_list_names --namespaces "$NAMESPACES"
-  check_list_names --ecr-namespaces "$ECR_NAMESPACES"
-  check_list_names --aks-namespaces "$AKS_NAMESPACES"
   if [[ -n $NAMESPACES && $SEAMLESS == 1 ]]; then die "--namespaces and --seamless cannot be used together"; fi
 
-  if (( SKIP_CLOUD )) && [[ -n $ECR_OPTS$GAR_OPTS$AKS_OPTS ]]; then
-    die "--skip-cloud-setup cannot be combined with${ECR_OPTS}${GAR_OPTS}${AKS_OPTS}"
-  fi
-  if [[ $ECR_MODE == jelly-node && -n $ECR_NAMESPACES ]]; then
-    die "--ecr-namespaces is for --ecr-mode cronjob. The jelly-node mode covers all namespaces."
-  fi
-  if [[ $ECR_MODE == cronjob && -z $ECR_NAMESPACES ]] && (( YES )); then
-    die "--ecr-mode cronjob needs --ecr-namespaces"
-  fi
-  if [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} || -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]]; then
-    [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} && -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]] \
-      || die "Set both AWS_ECR_ACCESS_KEY_ID and AWS_ECR_SECRET_ACCESS_KEY"
-    [[ -z $ECR_ROLE_ARN ]] || die "Use either --ecr-role-arn or AWS_ECR_ACCESS_KEY_ID / AWS_ECR_SECRET_ACCESS_KEY, not both"
-    [[ $ECR_MODE != jelly-node ]] || die "AWS_ECR_ACCESS_KEY_ID / AWS_ECR_SECRET_ACCESS_KEY work only with --ecr-mode cronjob.
-    The jelly-node mode uses an IAM role: unset them, or pass --ecr-mode cronjob --ecr-namespaces ..."
-  fi
-  if [[ -n $AKS_NAMESPACES && -z $AKS_CLIENT_ID ]]; then die "--aks-namespaces needs --aks-client-id"; fi
+  [[ -n $VALUES_FILE ]] || die "--values needs a file name"
+  (( TOL_SET )) && tolerations_json >/dev/null
 
   read_api_key
 }
@@ -394,58 +431,6 @@ validate_platform_options() {
   [[ -z $CLUSTER_LOCATION || $PLATFORM == eks || $PLATFORM == gke ]] \
     || die "--cluster-location applies to EKS and GKE only, but the cluster is $p"
   [[ -z $GCP_PROJECT || $PLATFORM == gke ]] || die "--project applies to GKE only, but the cluster is $p"
-  (( SKIP_CLOUD )) && return 0
-
-  case $PLATFORM in
-    eks)
-      [[ -n $ECR_OPTS ]] || return 0
-      if [[ -z $ECR_MODE ]]; then
-        if [[ -n $ECR_NAMESPACES ]]; then ECR_MODE=cronjob; else ECR_MODE=jelly-node; fi
-      fi
-      if [[ $ECR_MODE == jelly-node && ( -n $ECR_REGION || $ECR_SERVICE_ACCOUNT != default ) ]]; then
-        die "--ecr-region and --ecr-service-account are for --ecr-mode cronjob (with --ecr-namespaces)"
-      fi
-      [[ -z $ECR_NAMESPACES ]] || check_namespaces_exist "--ecr-namespaces" "$ECR_NAMESPACES"
-      if [[ $ECR_MODE == cronjob ]]; then
-        ECR_REGION=${ECR_REGION:-$CLUSTER_LOCATION}
-        require_value ECR_REGION --ecr-region "ECR region"
-      fi
-      # Without a role or a static key, the installer creates the IAM role
-      if [[ -z $ECR_ROLE_ARN && -z ${AWS_ECR_ACCESS_KEY_ID:-} ]]; then
-        require_value CLUSTER_NAME --cluster-name "EKS cluster name"
-        require_value CLUSTER_LOCATION --cluster-location "EKS cluster region"
-        have aws || fail "$E_PREREQ" "The AWS CLI is needed to create the IAM role for ECR access.
-    Install it (https://aws.amazon.com/cli/), or pass an existing role with --ecr-role-arn."
-      fi
-      ;;
-    gke)
-      [[ -n $GAR_SA ]] || return 0
-      require_value GCP_PROJECT --project "GCP project ID of the cluster"
-      have gcloud || fail "$E_PREREQ" "gcloud is needed for the Artifact Registry setup: https://cloud.google.com/sdk/docs/install"
-      ;;
-    aks)
-      [[ -z $AKS_NAMESPACES ]] || check_namespaces_exist "--aks-namespaces" "$AKS_NAMESPACES"
-      ;;
-  esac
-  return 0
-}
-
-# On upgrade, keep the environment of the installed release unless a new one is given:
-# helm upgrade would otherwise reset it to the chart default.
-keep_release_values() {
-  local values v
-  [[ -n $ENV_NAME ]] && ENV_SOURCE="--env"
-  [[ -n $MINIDEV ]] && MINIDEV_SOURCE="--minidev"
-  [[ -n $EXISTING_NS ]] || return 0
-  values=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' || true)
-  if [[ -z $ENV_NAME ]]; then
-    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1)
-    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; ENV_SOURCE="kept from the installed release"; fi
-  fi
-  if [[ -z $MINIDEV ]]; then
-    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"minidev":"\([^"]*\)".*/\1/p' | head -n 1)
-    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then MINIDEV=$v; MINIDEV_SOURCE="kept from the installed release"; fi
-  fi
   return 0
 }
 
@@ -468,10 +453,7 @@ check_tools() {
 connect_cluster() {
   if [[ -z $CONTEXT ]]; then
     CONTEXT=$(kubectl config current-context 2>/dev/null) \
-      || die "No current kubectl context. Configure access to your cluster first, for example:
-    EKS: aws eks update-kubeconfig --name <cluster> --region <region>
-    AKS: az aks get-credentials --name <cluster> --resource-group <rg>
-    GKE: gcloud container clusters get-credentials <cluster> --location <location>"
+      || die "No current kubectl context. Configure access to your cluster first."
   fi
   if ! kubectl config get-contexts "$CONTEXT" >/dev/null 2>&1; then
     die "kubectl context '$CONTEXT' not found. Available contexts:
@@ -543,82 +525,41 @@ explain_connect_error() {
   esac
 }
 
-# Cloud the nodes run on, from their providerID: aws | gce | azure | oci | ""
-detect_node_cloud() {
-  local pids
+# Platform from the nodes: their providerID first, then their labels.
+# No match: ask, or in non-interactive mode stop and ask for --platform.
+detect_platform() {
+  local pids labels
   pids=$(k get nodes -o jsonpath='{.items[*].spec.providerID}' 2>/dev/null || true)
   case $pids in
-    *aws://*) NODE_CLOUD=aws ;;
-    *gce://*) NODE_CLOUD=gce ;;
-    *azure://*) NODE_CLOUD=azure ;;
-    *ocid1.*|*oci://*) NODE_CLOUD=oci ;;
+    *aws://*) PLATFORM=eks ;;
+    *gce://*) PLATFORM=gke ;;
+    *azure://*) PLATFORM=aks ;;
+    *ocid1.*|*oci://*) PLATFORM=other ;;   # Oracle OKE: no platform-specific setup
   esac
-  if [[ -z $NODE_CLOUD && $AUTH_CMD == oci ]]; then NODE_CLOUD=oci; fi
-  return 0
-}
+  if [[ -n $PLATFORM ]]; then PLATFORM_SOURCE="detected from the nodes' providerID"; return 0; fi
 
-cloud_name() {
-  case $1 in
-    aws) echo "AWS" ;; gce) echo "Google Cloud" ;; azure) echo "Azure" ;; oci) echo "Oracle Cloud" ;; *) echo "$1" ;;
-  esac
-}
-
-detect_platform() {
-  local labels
   labels=$(k get nodes -o jsonpath='{range .items[*]}{.metadata.labels}{"\n"}{end}' 2>/dev/null || true)
-
-  if [[ $K8S_VERSION == *-eks-* || $SERVER_URL == *.eks.amazonaws.com* || $SERVER_URL == *.eks-cluster.*.api.aws* \
-     || $labels == *eks.amazonaws.com/* ]]; then
-    PLATFORM=eks
-  elif [[ $K8S_VERSION == *-gke.* || $CONTEXT == gke_* || $labels == *cloud.google.com/gke-* ]]; then
-    PLATFORM=gke
-  elif [[ $SERVER_URL == *.azmk8s.io* || $labels == *kubernetes.azure.com/cluster* ]]; then
-    PLATFORM=aks
-  elif [[ $NODE_CLOUD == oci || $labels == *oci.oraclecloud.com/* ]]; then
-    # Oracle OKE: no platform-specific setup, handled as a generic distribution
-    PLATFORM=other
-    PLATFORM_SOURCE="detected: Oracle OKE"
-    return 0
-  fi
-  if [[ -n $PLATFORM ]]; then PLATFORM_SOURCE="detected"; return 0; fi
-
-  local hint=""
-  case $NODE_CLOUD in
-    aws) hint="the nodes run on AWS, but this does not look like EKS" ;;
-    gce) hint="the nodes run on Google Cloud, but this does not look like GKE" ;;
-    azure) hint="the nodes run on Azure, but this does not look like AKS" ;;
+  case $labels in
+    *eks.amazonaws.com/*) PLATFORM=eks ;;
+    *cloud.google.com/gke-*) PLATFORM=gke ;;
+    *kubernetes.azure.com/*) PLATFORM=aks ;;
+    *oci.oraclecloud.com/*) PLATFORM=other ;;
   esac
-  warn "Could not determine the Kubernetes platform${hint:+ ($hint)}"
-  (( YES )) && die "Specify the platform with --platform aks|eks|gke|other"
-  tty_available || die "No interactive terminal available. Specify the platform with --platform aks|eks|gke|other"
+  if [[ -n $PLATFORM ]]; then PLATFORM_SOURCE="detected from the node labels"; return 0; fi
+
+  warn "Could not determine the platform from the nodes${pids:+ (providerID: ${pids%% *})}"
+  (( YES )) && die "Pass the platform with --platform eks|gke|aks|other (or aws|gcp|azure)"
+  tty_available || no_tty "Pass the platform with --platform eks|gke|aks|other (or aws|gcp|azure)"
   echo "Which platform is this cluster running on?"
-  echo "  1) AKS (Azure Kubernetes Service)"
-  echo "  2) EKS (Amazon Elastic Kubernetes Service)"
-  echo "  3) GKE (Google Kubernetes Engine)"
+  echo "  1) EKS (Amazon Elastic Kubernetes Service)"
+  echo "  2) GKE (Google Kubernetes Engine)"
+  echo "  3) AKS (Azure Kubernetes Service)"
   echo "  4) Other Kubernetes distribution"
-  case $(ask "Number: ") in
-    1) PLATFORM=aks ;; 2) PLATFORM=eks ;; 3) PLATFORM=gke ;; 4) PLATFORM=other ;;
+  case $(trim "$(ask "Number: ")") in
+    1) PLATFORM=eks ;; 2) PLATFORM=gke ;; 3) PLATFORM=aks ;; 4) PLATFORM=other ;;
     *) die "Invalid choice" ;;
   esac
   PLATFORM_SOURCE="provided"
-}
-
-# A platform chosen by hand (or with --platform) must match the cloud the nodes run on,
-# otherwise the platform-specific setup would configure the wrong cloud.
-check_platform_matches() {
-  local expected suggest
-  case $PLATFORM in
-    eks) expected=aws ;; gke) expected=gce ;; aks) expected=azure ;; *) return 0 ;;
-  esac
-  [[ -z $NODE_CLOUD || $NODE_CLOUD == "$expected" ]] && return 0
-  case $NODE_CLOUD in
-    aws) suggest=eks ;; gce) suggest=gke ;; azure) suggest=aks ;; *) suggest=other ;;
-  esac
-  local msg
-  msg="Platform '$PLATFORM' does not match the cluster: its nodes run on $(cloud_name "$NODE_CLOUD")."
-  if (( FORCE )); then warn "$msg Continuing because of --force"; return 0; fi
-  die "$msg
-    Choose '$suggest' for this cluster (--platform $suggest)."
 }
 
 # Fill CLUSTER_NAME / CLUSTER_LOCATION / GCP_PROJECT from the context when possible
@@ -652,6 +593,17 @@ detect_cluster_identity() {
       ;;
   esac
   return 0
+}
+
+# GKE: the project, location and name come from a gke_<project>_<location>_<name> context.
+# A renamed context does not have them: ask, or in non-interactive mode stop.
+require_gke_identity() {
+  [[ $PLATFORM == gke ]] || return 0
+  require_value GCP_PROJECT --project "GCP project ID of the cluster"
+  require_value CLUSTER_LOCATION --cluster-location "GKE cluster location (region or zone)"
+  require_value CLUSTER_NAME --cluster-name "GKE cluster name"
+  check_value --project "$GCP_PROJECT" "$GCP_ID_RE" "a GCP project ID"
+  check_value --cluster-location "$CLUSTER_LOCATION" '^[a-z0-9-]+$' "a region or zone such as europe-west1-b"
 }
 
 # Ask for a missing value interactively, or fail in non-interactive mode
@@ -688,25 +640,76 @@ check_unsupported_modes() {
   [[ -z $auto ]] && return 0
   local msg="$auto is not supported: it does not allow external node providers.
     Use a cluster with regular (self-managed or managed) node groups. See $DOCS/supported-platforms"
-  (( FORCE )) && { warn "$msg"; return 0; }
+  (( IGNORE_CHECKS )) && { warn "$msg"; return 0; }
   fail "$E_PREREQ" "$msg"
 }
 
 # Convert Kubernetes quantities to millicores / MiB
-cpu_m() { local v=$1; if [[ $v == *m ]]; then echo "${v%m}"; else awk -v c="$v" 'BEGIN{printf "%d", c*1000}'; fi; }
+# Node allocatable comes in canonical form: CPU in cores ("4") or millicores ("3920m"),
+# memory in Ki (sometimes Mi/Gi when exact, or plain bytes)
+cpu_m() { local v=$1; if [[ $v == *m ]]; then echo "${v%m}"; else echo $(( v * 1000 )); fi; }
 mem_mi() {
   local v=$1
   case $v in
     *Ki) echo $(( ${v%Ki} / 1024 )) ;;
     *Mi) echo "${v%Mi}" ;;
     *Gi) echo $(( ${v%Gi} * 1024 )) ;;
-    *Ti) echo $(( ${v%Ti} * 1024 * 1024 )) ;;
-    *k) echo $(( ${v%k} * 1000 / 1048576 )) ;;
-    *M) echo $(( ${v%M} * 1000000 / 1048576 )) ;;
-    *G) echo $(( ${v%G} * 1000000000 / 1048576 )) ;;
-    *[0-9]) echo $(( v / 1048576 )) ;;
-    *) echo 0 ;;
+    *) echo $(( v / 1048576 )) ;;
   esac
+}
+
+# Does a toleration of the merged values tolerate this taint? tolerated KEY VALUE EFFECT
+tolerated() {
+  local key=$1 value=$2 effect=$3 tk to tv te
+  while IFS='|' read -r tk to tv te; do
+    [[ -z $te || $te == "$effect" ]] || continue
+    if [[ $to == Exists ]]; then
+      [[ -z $tk || $tk == "$key" ]] && return 0
+    else
+      [[ $tk == "$key" && $tv == "$value" ]] && return 0
+    fi
+  done < <(sed -n 's/^# T //p' "$TMP_DIR/merged.txt")
+  return 1
+}
+
+# Nodes the Operator pods can run on: no NoSchedule / NoExecute taint they do not tolerate,
+# and ~2 vCPU / 4 GB allocatable. Sets NODES_FIT (count), NODES_TOTAL and BLOCKING_TAINTS.
+NODES_FIT=0 NODES_TOTAL=0 BLOCKING_TAINTS=""
+check_nodes() {
+  local rows name cpu mem managed taints taint key rest value effect usable
+  NODES_FIT=0 NODES_TOTAL=0 BLOCKING_TAINTS=""
+  # "|" separates the columns: empty ones would collapse with a whitespace separator
+  rows=$(k get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.allocatable.cpu}{"|"}{.status.allocatable.memory}{"|"}{.metadata.labels.node\.jellycloud\.io/managed}{"|"}{range .spec.taints[*]}{.key}{"="}{.value}{":"}{.effect}{" "}{end}{"\n"}{end}' 2>/dev/null || true)
+  while IFS='|' read -r name cpu mem managed taints; do
+    [[ -n $name && $managed != true ]] || continue   # JellyCloud nodes do not run the Operator
+    NODES_TOTAL=$((NODES_TOTAL + 1))
+    usable=1
+    for taint in $taints; do
+      key=${taint%%=*} rest=${taint#*=}
+      value=${rest%:*} effect=${rest##*:}
+      [[ $effect == NoSchedule || $effect == NoExecute ]] || continue
+      tolerated "$key" "$value" "$effect" && continue
+      usable=0
+      [[ " $BLOCKING_TAINTS " == *" $taint "* ]] || BLOCKING_TAINTS+="${BLOCKING_TAINTS:+ }$taint"
+    done
+    (( usable )) || continue
+    if (( $(cpu_m "$cpu") >= 1900 && $(mem_mi "$mem") >= 3300 )); then NODES_FIT=$((NODES_FIT + 1)); fi
+  done <<<"$rows"
+}
+
+# Taints as --toleration specs / JSON list, to offer them when no node is free of them
+taints_json() {
+  local taint key rest value effect list=""
+  for taint in $BLOCKING_TAINTS; do
+    key=${taint%%=*} rest=${taint#*=}
+    value=${rest%:*} effect=${rest##*:}
+    if [[ -n $value ]]; then
+      list+="${list:+,}{\"key\":\"$key\",\"operator\":\"Equal\",\"value\":\"$value\",\"effect\":\"$effect\"}"
+    else
+      list+="${list:+,}{\"key\":\"$key\",\"operator\":\"Exists\",\"effect\":\"$effect\"}"
+    fi
+  done
+  printf '[%s]' "$list"
 }
 
 preflight_checks() {
@@ -734,32 +737,80 @@ preflight_checks() {
     ok "Permissions: cluster-admin level access"
   fi
 
-  # At least one node with ~2 vCPU / 4 GB allocatable for the Operator
-  local rows name cpu mem fit=0
-  rows=$(k get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.allocatable.cpu}{"\t"}{.status.allocatable.memory}{"\n"}{end}' 2>/dev/null || true)
-  while IFS=$'\t' read -r name cpu mem; do
-    [[ -n $name ]] || continue
-    if (( $(cpu_m "$cpu") >= 1900 && $(mem_mi "$mem") >= 3300 )); then fit=1; fi
-  done <<<"$rows"
-  if (( fit )); then
-    ok "Node capacity: OK"
-  elif [[ -z $rows ]]; then
+  check_nodes
+  # Every node has a taint the pods do not tolerate: offer to tolerate them (interactive, none configured)
+  if (( NODES_TOTAL > 0 )) && [[ -n $BLOCKING_TAINTS ]] && (( NODES_FIT == 0 && ! YES && ! TOL_SET )) \
+      && ! grep -q '^# T ' "$TMP_DIR/merged.txt"; then
+    warn "Node taints keep the JellyCloud pods off: $BLOCKING_TAINTS"
+    if confirm "Let the JellyCloud pods tolerate these taints (common.tolerations in $VALUES_FILE)?"; then
+      OVR+=(--set-json "common.tolerations=$(taints_json)")
+      TOL_SET=1 WRITE_VALUES=1
+      merge_values
+      check_nodes
+    fi
+  fi
+  if (( NODES_FIT )); then
+    ok "Nodes for the Operator: $NODES_FIT"
+  elif (( NODES_TOTAL == 0 )); then
     warn "No nodes visible yet (autoscaled cluster?). The Operator needs a node with 2 vCPUs and 4 GB memory."
+  elif [[ -n $BLOCKING_TAINTS ]]; then
+    warn "No node the JellyCloud pods can run on: taints $BLOCKING_TAINTS are not tolerated
+    (or the other nodes are smaller than 2 vCPUs and 4 GB). Tolerate them with --toleration, for example:
+      --toleration ${BLOCKING_TAINTS%% *}"
+    problems=$((problems + 1))
   else
     warn "No node has 2 vCPUs and 4 GB of allocatable memory. The Operator pods may stay Pending."
   fi
 
   if (( problems )); then
-    (( FORCE )) || fail "$E_PREREQ" "Pre-flight checks failed (see above). Fix the problems or rerun with --force."
-    warn "Continuing because of --force"
+    (( IGNORE_CHECKS )) || fail "$E_PREREQ" "Pre-flight checks failed (see above). Fix the problems or rerun with --ignore-checks."
+    warn "Continuing because of --ignore-checks"
   fi
 }
 
+# On upgrade, keep the environment (env, minidev) of the installed release unless an option or the
+# values file gives it: helm upgrade would otherwise reset it to the chart default.
+keep_release_values() {
+  local values v
+  [[ -n $EXISTING_NS ]] || return 0
+  values=$(h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' || true)
+  if [[ -z $ENV_NAME ]] && ! rv_get "$TMP_DIR/file.txt" env >/dev/null; then
+    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"env":"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then ENV_NAME=$v; fi
+  fi
+  if [[ -z $MINIDEV ]]; then
+    v=$(printf '%s' "$values" | sed -n 's/.*[{,]"minidev":"\([^"]*\)".*/\1/p' | head -n 1)
+    if [[ -n $v && $v =~ $HELM_VALUE_RE ]]; then MINIDEV=$v; fi
+  fi
+  return 0
+}
+
+# --all: also a release in a pending state. Plain helm list hides it, for example while the Supervisor
+# upgrades its own release, and the installer would take an upgrade for a new install.
 find_existing_release() {
   local name=$1 out
-  out=$(h list -A --filter "^${name}\$" -o json 2>/dev/null || true)
+  out=$(h list -A --all --filter "^${name}\$" -o json 2>/dev/null || true)
   EXISTING_NS=$(printf '%s' "$out" | sed -n 's/.*"namespace":"\([^"]*\)".*/\1/p' | head -n 1)
   EXISTING_CHART=$(printf '%s' "$out" | sed -n 's/.*"chart":"\([^"]*\)".*/\1/p' | head -n 1)
+  EXISTING_STATUS=$(printf '%s' "$out" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p' | head -n 1)
+  # Uninstalled with --keep-history: not installed
+  if [[ $EXISTING_STATUS == uninstalled ]]; then EXISTING_NS="" EXISTING_CHART="" EXISTING_STATUS=""; fi
+  return 0
+}
+
+# The Supervisor upgrades its own release to the version of its environment: wait until that is done,
+# or helm refuses the upgrade (another operation is in progress) and the values read now would be stale.
+wait_release_settled() {
+  [[ $EXISTING_STATUS == pending-* ]] || return 0
+  log "The release $RELEASE is being changed ($EXISTING_STATUS), probably by the Supervisor: waiting (up to ${TIMEOUT}s)"
+  local deadline=$((SECONDS + TIMEOUT))
+  while [[ $EXISTING_STATUS == pending-* ]]; do
+    (( SECONDS < deadline )) || fail "$E_TIMEOUT" "The release $RELEASE is still $EXISTING_STATUS after ${TIMEOUT}s.
+    Check it with:  helm --kube-context $CONTEXT history $RELEASE -n $EXISTING_NS"
+    sleep 5
+    find_existing_release "$RELEASE"
+  done
+  ok "Release $RELEASE: $EXISTING_STATUS"
 }
 
 # Namespaces that need to exist before we touch them
@@ -775,48 +826,255 @@ check_namespaces_exist() {
     Create them first:  kubectl create namespace <name>"
 }
 
+# ---------- values file ----------
+# The values file is read and merged by helm itself (helm template on a small local chart, no
+# cluster access): no YAML tool is needed, and the merge is the one helm upgrade does.
+values_chart_init() {
+  VCHART="$TMP_DIR/values-chart"
+  mkdir -p "$VCHART/templates"
+  printf 'apiVersion: v2\nname: jellycloud-values\nversion: 0.0.0\n' >"$VCHART/Chart.yaml"
+  # "# V <path> <json>" for each setting the values have, "# T key|operator|value|effect" for each toleration
+  cat >"$VCHART/templates/read.yaml" <<'EOF'
+# values
+{{- range $p := list "apiKey" "env" "security.namespaced" "common.tolerations" }}
+{{- $cur := $.Values }}{{ $found := true }}
+{{- range $k := splitList "." $p }}
+{{- if and $found (kindIs "map" $cur) (hasKey $cur $k) }}{{ $cur = index $cur $k }}{{ else }}{{ $found = false }}{{ end }}
+{{- end }}
+{{- if $found }}
+# V {{ $p }} {{ toJson $cur }}
+{{- end }}
+{{- end }}
+{{- $common := $.Values.common }}
+{{- if kindIs "map" $common }}{{ range (get $common "tolerations" | default list) }}
+# T {{ get . "key" }}|{{ get . "operator" }}|{{ get . "value" }}|{{ get . "effect" }}
+{{- end }}{{ end }}
+EOF
+  printf '{{ toYaml .Values }}\n' >"$VCHART/templates/dump.yaml"
+}
+
+# values_render TEMPLATE OUTFILE [helm values arguments]
+values_render() {
+  local tpl=$1 out=$2
+  shift 2
+  if ! helm template jellycloud-values "$VCHART" --show-only "templates/$tpl" "$@" >"$out" 2>"$TMP_DIR/values.err"; then
+    fail "$E_INPUT" "Could not read the values (${VALUES_FILE}):
+$(head -n 3 "$TMP_DIR/values.err" | sed 's/^/      /')"
+  fi
+}
+
+# rv_get RENDER PATH: print the value of PATH (strings unquoted), fail when the key is missing
+rv_get() {
+  local line json
+  line=$(grep -F -m 1 "# V $2 " "$1") || return 1
+  json=${line#"# V $2 "}
+  case $json in
+    \"*\")
+      json=${json#\"}; json=${json%\"}
+      [[ $json != *\\* ]] || fail "$E_INPUT" "Unsupported characters in $2 of $VALUES_FILE" ;;
+  esac
+  printf '%s' "$json"
+}
+
+# Values file, then this run's tolerations on top
+values_args() {
+  [[ -f $VALUES_FILE ]] && printf '%s\n' -f "$VALUES_FILE"
+  local a
+  for a in ${OVR[@]+"${OVR[@]}"}; do printf '%s\n' "$a"; done
+}
+
+# Render the merged values (file + this run's tolerations) into merged.txt
+merge_values() {
+  local -a args=()
+  local a
+  while IFS= read -r a; do args+=("$a"); done < <(values_args)
+  values_render read.yaml "$TMP_DIR/merged.txt" ${args[@]+"${args[@]}"}
+}
+
+# An existing values file: use it as is, or check the node taints and generate its tolerations again
+read_values_file() {
+  : >"$TMP_DIR/file.txt"
+  if [[ -e $VALUES_FILE && ! -f $VALUES_FILE ]]; then fail "$E_INPUT" "$VALUES_FILE is not a file"; fi
+  [[ -f $VALUES_FILE ]] || return 0
+  values_render read.yaml "$TMP_DIR/file.txt" -f "$VALUES_FILE"
+  if rv_get "$TMP_DIR/file.txt" apiKey >/dev/null; then
+    warn "$VALUES_FILE contains apiKey. Keep the API key out of files (use --api-key or the prompt); the installer's key is used."
+  fi
+  local n
+  n=$(grep -c '^# T ' "$TMP_DIR/file.txt" || true)
+  if (( TOL_SET )); then
+    log "Values file $VALUES_FILE found: --toleration replaces its tolerations"
+    WRITE_VALUES=1
+    return 0
+  fi
+  log "Values file $VALUES_FILE found ($n tolerations)"
+  (( YES )) && { log "Using it as is (-y)"; return 0; }
+  echo "  1) Use it as is"
+  echo "  2) Check the node taints and generate its tolerations again"
+  local choice
+  ask_into choice "Number [1]: "
+  case $choice in
+    ""|1) log "Using $VALUES_FILE as is" ;;
+    2) OVR+=(--set-json "common.tolerations=[]"); WRITE_VALUES=1
+       log "The tolerations of $VALUES_FILE are generated again from the node taints" ;;
+    *) fail "$E_INPUT" "Invalid choice" ;;
+  esac
+}
+
+# The values (file, tolerations and the helm --set values) must pass the chart itself
+# (its values.schema.json) before anything changes
+check_values_with_chart() {
+  local -a args=()
+  local a err
+  while IFS= read -r a; do args+=("$a"); done < <(values_args)
+  if ! err=$(helm template "$RELEASE" "$CHART" --version "$VERSION" --namespace "$HELM_NS" \
+      ${args[@]+"${args[@]}"} ${HELM_SETS[@]+"${HELM_SETS[@]}"} --set apiKey=placeholder 2>&1 >/dev/null); then
+    fail "$E_INPUT" "The values do not pass the chart's checks:
+$(printf '%s\n' "$err" | grep -v '^[[:space:]]*$' | head -n 8 | sed 's/^/      /')"
+  fi
+}
+
+# The values file: what it had, with the tolerations of this run
+write_values_file() {
+  (( WRITE_VALUES )) || return 0
+  local -a args=()
+  local a out="$TMP_DIR/values-out.yaml"
+  while IFS= read -r a; do args+=("$a"); done < <(values_args)
+  values_render dump.yaml "$TMP_DIR/dump.yaml" ${args[@]+"${args[@]}"}
+  {
+    echo "# JellyCloud Operator Helm values, written by the JellyCloud installer (comments are not kept)."
+    echo "# Rerun the installer with --values <this file>, or use it with helm (the API key is not stored here):"
+    echo "#   helm upgrade --install $RELEASE $CHART --version <version> \\"
+    echo "#     --namespace $HELM_NS -f <this file> --set apiKey=<key>"
+    sed '/^---$/d; /^# Source: /d' "$TMP_DIR/dump.yaml"
+  } >"$out"
+  # A dry run writes the file too (review it, then apply it with a run without --dry-run)
+  cp "$out" "$VALUES_FILE" || fail "$E_INPUT" "Cannot write $VALUES_FILE"
+  ok "Values file written: $VALUES_FILE"
+  (( DRY_RUN )) && sed 's/^/    /' "$out" >&2
+  return 0
+}
+
+# KEY[=VALUE][:EFFECT[:SECONDS]] -> toleration as JSON
+toleration_json() {
+  local spec=$1 kv=$1 effect="" secs="" key value="" op=Exists json
+  if [[ $spec == *:* ]]; then
+    kv=${spec%%:*} effect=${spec#*:}
+    if [[ $effect == *:* ]]; then secs=${effect#*:} effect=${effect%%:*}; fi
+  fi
+  if [[ $kv == *=* ]]; then key=${kv%%=*} value=${kv#*=} op=Equal; else key=$kv; fi
+  [[ $key =~ $TAINT_KEY_RE && $value =~ ^[A-Za-z0-9._-]*$ ]] || die "Invalid --toleration '$spec' (KEY[=VALUE][:EFFECT[:SECONDS]])"
+  [[ -n $key || $op == Exists ]] || die "Invalid --toleration '$spec': a value needs a key"
+  case $effect in ""|NoSchedule|PreferNoSchedule|NoExecute) ;;
+    *) die "Invalid --toleration '$spec': effect is NoSchedule, PreferNoSchedule or NoExecute" ;; esac
+  [[ -z $secs || ( $secs =~ ^[0-9]+$ && $effect == NoExecute ) ]] \
+    || die "Invalid --toleration '$spec': SECONDS is a number, for NoExecute only"
+  json="{\"operator\":\"$op\""
+  [[ -n $key ]] && json+=",\"key\":\"$key\""
+  [[ $op == Equal ]] && json+=",\"value\":\"$value\""
+  [[ -n $effect ]] && json+=",\"effect\":\"$effect\""
+  [[ -n $secs ]] && json+=",\"tolerationSeconds\":$secs"
+  printf '%s}' "$json"
+}
+
+# --toleration options -> JSON list ('' alone: empty list)
+tolerations_json() {
+  local spec list=""
+  if (( ${#TOL_SPECS[@]} == 1 )) && [[ -z ${TOL_SPECS[0]} ]]; then printf '[]'; return 0; fi
+  for spec in "${TOL_SPECS[@]}"; do
+    [[ -n $spec ]] || die "--toleration '' clears the list and cannot be combined with other --toleration options"
+    list+="${list:+,}$(toleration_json "$spec")"
+  done
+  printf '[%s]' "$list"
+}
+
 # ---------- install ----------
+# The chart version must exist. Without --version: the latest (stable) chart, whose version is then
+# used for every helm call of this run.
+check_chart() {
+  local out
+  local -a pin=()
+  [[ -n $VERSION ]] && pin=(--version "$VERSION")
+  if ! out=$(helm show chart "$CHART" ${pin[@]+"${pin[@]}"} 2>&1); then
+    fail "$E_PREREQ" "Cannot get the chart $CHART ${VERSION:-(latest)}. Check the version (JellyCloud Console)
+    and that this machine reaches registry-1.docker.io.
+$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 3 | sed 's/^/      /')"
+  fi
+  if [[ -z $VERSION ]]; then
+    VERSION=$(printf '%s\n' "$out" | sed -n 's/^version:[[:space:]]*//p' | head -n 1)
+    [[ $VERSION =~ $VERSION_RE ]] || fail "$E_PREREQ" "Cannot read the version of the latest chart $CHART"
+    log "Supervisor chart: latest version $VERSION"
+  fi
+}
+
+# Helm values that do not go to the values file: the environment and the access mode
+HELM_SETS=()
+helm_sets() {
+  HELM_SETS=()
+  [[ -n $ENV_NAME ]] && HELM_SETS+=(--set "env=$ENV_NAME")
+  [[ -n $MINIDEV ]] && HELM_SETS+=(--set "minidev=$MINIDEV")
+  [[ -n $NAMESPACED ]] && HELM_SETS+=(--set-json "security.namespaced=$NAMESPACED")
+  return 0
+}
+
+# After a helm failure: the last lines of the newest Supervisor pod's log (its install job runs in the
+# jelly namespace), or, when it never started (no node with room for it, for example), its state and
+# its last event.
+show_supervisor_pod() {
+  local pod logs state event
+  pod=$(k -n "$JELLY_NS" get pods -l app.kubernetes.io/name=jelly-supervisor \
+    --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n 1 || true)
+  [[ -n $pod ]] || { warn "No Supervisor pod in namespace '$JELLY_NS'"; return 0; }
+  logs=$(k -n "$JELLY_NS" logs "$pod" --tail=5 2>/dev/null | redact || true)
+  if [[ -n $logs ]]; then
+    warn "Last lines of the Supervisor log ($JELLY_NS/${pod#pod/}):"
+    printf '%s\n' "$logs" | sed 's/^/    /' >&2
+    return 0
+  fi
+  state=$(k -n "$JELLY_NS" get "$pod" -o jsonpath='{.status.phase}{" "}{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)
+  state=${state% }
+  event=$(k -n "$JELLY_NS" get events --field-selector "involvedObject.name=${pod#pod/}" \
+    --sort-by=.lastTimestamp -o jsonpath='{range .items[-1:]}{.reason}{": "}{.message}{end}' 2>/dev/null || true)
+  warn "The Supervisor pod $JELLY_NS/${pod#pod/} has no log yet. State: ${state:-unknown}${event:+
+    Last event: $event}"
+}
+
 install_supervisor() {
   step "Installing the JellyCloud Operator"
-  # The JellyCloud Helm command:
-  #   helm upgrade --install jellycloud <chart> --set apiKey=<key> --version <version> [--set env=...]
-  # The API key goes in a private values file to keep it out of the process list.
-  local values_file="$TMP_DIR/values.yaml"
-  ( umask 077; printf 'apiKey: "%s"\n' "$(printf '%s' "$API_KEY" | sed 's/\\/\\\\/g; s/"/\\"/g')" >"$values_file" )
-  local -a args=(upgrade --install "$RELEASE" "$CHART" --version "$VERSION" --values "$values_file"
-    --namespace "$HELM_NS" --wait --timeout "${TIMEOUT}s")
-  [[ -n $ENV_NAME ]] && args+=(--set "env=$ENV_NAME")
-  [[ -n $MINIDEV ]] && args+=(--set "minidev=$MINIDEV")
-  [[ -n $NAMESPACES ]] && args+=(--set security.namespaced=true)
+  # The API key goes in a private values file to keep it out of the process list and the values file
+  local key_file="$TMP_DIR/api-key.yaml"
+  ( umask 077; printf 'apiKey: "%s"\n' "$(printf '%s' "$API_KEY" | sed 's/\\/\\\\/g; s/"/\\"/g')" >"$key_file" )
+  local -a args=(upgrade --install "$RELEASE" "$CHART" --version "$VERSION" --namespace "$HELM_NS")
+  [[ -f $VALUES_FILE ]] && args+=(--values "$VALUES_FILE")
+  args+=(--values "$key_file" ${HELM_SETS[@]+"${HELM_SETS[@]}"} --wait --timeout "${TIMEOUT}s")
 
-  run h "${args[@]}" || die "helm install failed. Check the output above; you can safely rerun the installer."
-  rm -f "$values_file"
+  if ! run h "${args[@]}"; then
+    show_supervisor_pod
+    die "helm install failed. Check the output above; you can safely rerun the installer."
+  fi
+  rm -f "$key_file"
   done_step "Operator release '$RELEASE' installed in namespace '$HELM_NS' (version $VERSION)"
 }
 
-# Wait until the jelly namespace pods are ready and the ClusterConfig exists
-wait_operator_ready() {
+# helm --wait has returned: wait only for the ClusterConfig to patch. On a new install the controller
+# creates it once it starts.
+wait_cluster_config() {
   (( DRY_RUN )) && return 0
-  step "Waiting for the Operator to initialize (up to ${TIMEOUT}s)"
-  local deadline=$((SECONDS + TIMEOUT)) pods not_ready total last=""
-  while :; do
-    pods=$(k -n "$JELLY_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{" "}{.status.containerStatuses[*].ready}{"\n"}{end}' 2>/dev/null || true)
-    total=$(printf '%s\n' "$pods" | awk 'NF && $2 != "Succeeded"' | wc -l | tr -d ' ')
-    not_ready=$(printf '%s\n' "$pods" | awk 'NF && $2 != "Succeeded" && ($2 != "Running" || / false/ || NF < 3)' | wc -l | tr -d ' ')
-    if (( total > 0 && not_ready == 0 )) && k get "$CC_KIND" "$CC_NAME" >/dev/null 2>&1; then
-      done_step "Operator is running ($total pods ready in namespace '$JELLY_NS')"
-      return 0
-    fi
+  [[ -n $CC_PATCH ]] || return 0
+  k get "$CC_KIND" "$CC_NAME" >/dev/null 2>&1 && return 0
+  step "Waiting for the Operator to create the ClusterConfig (up to ${TIMEOUT}s)"
+  local deadline=$((SECONDS + TIMEOUT))
+  until k get "$CC_KIND" "$CC_NAME" >/dev/null 2>&1; do
     if (( SECONDS >= deadline )); then
-      warn "The Operator did not become ready in ${TIMEOUT}s. Current state:"
+      warn "No ClusterConfig after ${TIMEOUT}s. Pods in namespace '$JELLY_NS':"
       k -n "$JELLY_NS" get pods >&2 2>&1 || true
-      fail "$E_TIMEOUT" "Check the pods with:  kubectl -n $JELLY_NS describe pods
-    The installer is safe to rerun once the problem is fixed (or rerun with a larger --timeout)."
+      fail "$E_TIMEOUT" "The Operator is installed, but the ClusterConfig settings were not set.
+    Check the controller with:  kubectl -n $JELLY_NS logs deploy/jelly-controller
+    Then rerun the installer (or rerun with a larger --timeout)."
     fi
-    local now="pods ready: $((total - not_ready))/$total"
-    [[ $now != "$last" ]] && log "$now" && last=$now
     sleep 5
   done
+  done_step "ClusterConfig created"
 }
 
 configure_selective_mode() {
@@ -851,448 +1109,361 @@ configure_selective_mode() {
   done_step "Selective mode: JellyCloud manages only namespaces $NAMESPACES"
 }
 
-configure_scheduling_mode() {
-  [[ -n $SCHED_MODE ]] || return 0
-  run k patch "$CC_KIND" "$CC_NAME" --type merge \
-    -p "{\"spec\":{\"scheduling\":{\"mode\":\"$SCHED_MODE\"}}}" >/dev/null \
-    || die "Could not update the ClusterConfig"
-  done_step "Cluster-wide scheduling mode: $SCHED_MODE"
+# ---------- ClusterConfig ----------
+# The ClusterConfig before this run. A new install has none yet: the Operator creates it with its defaults.
+read_cluster_config() {
+  local out
+  out=$(k get "$CC_KIND" "$CC_NAME" -o jsonpath='{.spec.credentials.aws.roleARN}{"|"}{.spec.credentials.gcp.serviceAccount}{"|"}{.spec.credentials.azure.clientID}' 2>/dev/null) || return 0
+  IFS='|' read -r CUR_ROLE_ARN CUR_GAR_SA CUR_AKS_ID <<<"$out"
 }
 
-configure_cluster_name() {
-  [[ -n $CLUSTER_NAME ]] || return 0
-  run k patch "$CC_KIND" "$CC_NAME" --type merge \
-    -p "{\"spec\":{\"global\":{\"clusterName\":\"$CLUSTER_NAME\"}}}" >/dev/null \
-    || die "Could not update the ClusterConfig"
-  done_step "Cluster name: $CLUSTER_NAME"
+# One merge patch with the settings given (option or answer); "" removes a field. Nothing else is
+# set: the Operator's defaults stay unless a setting was asked for.
+CC_PATCH=""
+CC_CHANGES=()
+cluster_config_patch() {
+  local global="" sched="" creds="" c=""
+  CC_CHANGES=()
+  if (( CLUSTER_NAME_OPT )); then
+    global="\"clusterName\":$(json_or_null "$CLUSTER_NAME")"; CC_CHANGES+=("cluster name: $CLUSTER_NAME")
+  fi
+  if [[ -n $SCHED_MODE ]]; then
+    sched="\"mode\":$(json_or_null "$SCHED_MODE")"; CC_CHANGES+=("scheduling mode: $SCHED_MODE")
+  fi
+  if (( ECR_SET )); then
+    creds+="${creds:+,}\"aws\":{\"roleARN\":$(json_or_null "$ECR_ROLE_ARN")}"
+    CC_CHANGES+=("ECR role: ${ECR_ROLE_ARN:-removed (the existing IAM roles)}")
+  fi
+  if (( GAR_SET )); then
+    creds+="${creds:+,}\"gcp\":{\"serviceAccount\":$(json_or_null "$GAR_SA")}"
+    CC_CHANGES+=("GCP service account: ${GAR_SA:-removed}")
+  fi
+  if (( AKS_SET )); then
+    creds+="${creds:+,}\"azure\":{\"clientID\":$(json_or_null "$AKS_CLIENT_ID")}"
+    CC_CHANGES+=("Azure client ID: ${AKS_CLIENT_ID:-removed}")
+  fi
+  [[ -n $global ]] && c+="${c:+,}\"global\":{$global}"
+  [[ -n $sched ]] && c+="${c:+,}\"scheduling\":{$sched}"
+  [[ -n $creds ]] && c+="${c:+,}\"credentials\":{$creds}"
+  CC_PATCH=""
+  [[ -n $c ]] && CC_PATCH="{\"spec\":{$c}}"
+  return 0
+}
+
+configure_cluster_config() {
+  [[ -n $CC_PATCH ]] || return 0
+  step "Updating the ClusterConfig"
+  run k patch "$CC_KIND" "$CC_NAME" --type merge -p "$CC_PATCH" >/dev/null \
+    || fail "$E_INSTALL" "The ClusterConfig was not updated (see the error above). The Operator is installed:
+    fix the setting and rerun the installer."
+  local c
+  for c in "${CC_CHANGES[@]}"; do done_step "ClusterConfig $c"; done
+}
+
+# ---------- settings ----------
+# Asked in interactive runs when neither an option nor the ClusterConfig has them
+resolve_settings() {
+  case $PLATFORM in
+    eks) resolve_eks ;;
+    gke) resolve_gke ;;
+    aks) resolve_aks ;;
+  esac
+  if (( TOL_SET )); then OVR+=(--set-json "common.tolerations=$(tolerations_json)"); WRITE_VALUES=1; fi
+  if [[ -n $NAMESPACES ]]; then NAMESPACED=true
+  elif (( SEAMLESS )); then NAMESPACED=false; fi
+  helm_sets
+  cluster_config_patch
+  merge_values
 }
 
 # ---------- EKS: Amazon ECR ----------
-write_ecr_manifests() {
-  local ns=$1 mode=$2 region=$3 role=$4 f=$5 sa_meta="" env_block
-  if [[ $mode == irsa ]]; then
-    sa_meta="  annotations:
-    eks.amazonaws.com/role-arn: \"$role\""
-    env_block="              env:
-                - name: AWS_REGION
-                  value: \"$region\""
-  else
-    env_block="              envFrom:
-                - secretRef:
-                    name: $ECR_CREDS_SECRET"
+# vnode creates the image pull secrets for ECR images itself, in every namespace: it calls
+# ecr:GetAuthorizationToken with the AWS credentials of the jelly/jelly-node service account.
+# With a dedicated IAM role (ClusterConfig spec.credentials.aws.roleARN), the controller annotates
+# jelly-node with it (IRSA) and restarts the JellyCloud node pods. The role must already exist: the
+# installer only reads it (aws iam get-role), it creates and changes nothing in IAM.
+resolve_eks() {
+  if (( ECR_SET )); then
+    [[ -z $ECR_ROLE_ARN ]] && return 0
+    check_ecr_role || fail "$E_INPUT" "IAM role $ECR_ROLE_ARN not found. Create it first, or pass another role (--ecr-role-arn)."
+    return 0
   fi
-  cat >"$f" <<EOF
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: $ECR_REFRESHER_SA
-  namespace: $ns
-  labels:
-    $MANAGED_BY_KEY: $MANAGED_BY_VAL
-$sa_meta
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: ecr-secret-writer
-  namespace: $ns
-  labels:
-    $MANAGED_BY_KEY: $MANAGED_BY_VAL
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "create", "update", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: $ECR_REFRESHER_SA
-  namespace: $ns
-  labels:
-    $MANAGED_BY_KEY: $MANAGED_BY_VAL
-subjects:
-  - kind: ServiceAccount
-    name: $ECR_REFRESHER_SA
-    namespace: $ns
-roleRef:
-  kind: Role
-  name: ecr-secret-writer
-  apiGroup: rbac.authorization.k8s.io
----
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: $ECR_CRONJOB
-  namespace: $ns
-  labels:
-    $MANAGED_BY_KEY: $MANAGED_BY_VAL
-spec:
-  schedule: "0 */6 * * *"
-  concurrencyPolicy: Forbid
-  successfulJobsHistoryLimit: 1
-  failedJobsHistoryLimit: 2
-  jobTemplate:
-    spec:
-      template:
-        metadata:
-          labels:
-            app.kubernetes.io/name: $ECR_CRONJOB
-          annotations:
-            # keep the refresher on the regular EKS nodes
-            $SCHED_MODE_ANNOTATION: forbidden
-        spec:
-          serviceAccountName: $ECR_REFRESHER_SA
-          restartPolicy: OnFailure
-          volumes:
-            - name: token
-              emptyDir: {}
-          initContainers:
-            # Fetch a fresh ECR token and registry address
-            - name: get-token
-              image: $AWS_CLI_IMAGE
-$env_block
-              volumeMounts:
-                - name: token
-                  mountPath: /token
-              command:
-                - /bin/sh
-                - -c
-                - |
-                  set -e
-                  ACCOUNT_ID=\$(aws sts get-caller-identity --query Account --output text)
-                  echo "\${ACCOUNT_ID}.dkr.ecr.\${AWS_REGION}.amazonaws.com" > /token/registry
-                  aws ecr get-login-password --region "\${AWS_REGION}" > /token/password
-          containers:
-            # Write the token into the $ECR_PULL_SECRET secret
-            - name: update-secret
-              image: $KUBECTL_IMAGE
-              volumeMounts:
-                - name: token
-                  mountPath: /token
-              command:
-                - /bin/sh
-                - -c
-                - |
-                  set -e
-                  kubectl create secret docker-registry $ECR_PULL_SECRET \\
-                    --docker-server="\$(cat /token/registry)" \\
-                    --docker-username=AWS \\
-                    --docker-password="\$(cat /token/password)" \\
-                    --namespace=$ns \\
-                    --dry-run=client -o yaml | kubectl apply -f -
-EOF
-}
-
-# Create or update the IRSA role for ECR reads, trusted by the given service accounts
-# ("system:serviceaccount:<ns>:<sa>" ...); sets ECR_ROLE_ARN
-ensure_ecr_irsa_role() {
-  local subs_new=$1
-  have aws || die "The AWS CLI is needed to create the IAM role for ECR access.
-    Install it (https://aws.amazon.com/cli/), or pass an existing role with --ecr-role-arn."
-  local info arn issuer partition account host provider role_name existing subs sub json f
-
-  info=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$CLUSTER_LOCATION" \
-    --query '[cluster.arn, cluster.identity.oidc.issuer]' --output text 2>&1) \
-    || die "Could not describe EKS cluster '$CLUSTER_NAME' in $CLUSTER_LOCATION:
-    $info"
-  arn=$(printf '%s' "$info" | cut -f1)
-  issuer=$(printf '%s' "$info" | cut -f2)
-  partition=$(printf '%s' "$arn" | cut -d: -f2)
-  account=$(printf '%s' "$arn" | cut -d: -f5)
-  host=${issuer#https://}
-  provider="arn:${partition}:iam::${account}:oidc-provider/${host}"
-
-  aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$provider" >/dev/null 2>&1 \
-    || die "The cluster has no IAM OIDC provider, so IRSA cannot be used. Create it once with:
-      eksctl utils associate-iam-oidc-provider --cluster $CLUSTER_NAME --region $CLUSTER_LOCATION --approve
-    then rerun the installer. Or pass an existing role with --ecr-role-arn."
-
-  role_name="jellycloud-ecr-${CLUSTER_NAME}"
-  role_name=${role_name:0:64}
-
-  # Keep the service accounts already trusted by the role (other namespaces, the other mode)
-  subs=$subs_new
-  existing=$(aws iam get-role --role-name "$role_name" \
-    --query "Role.AssumeRolePolicyDocument.Statement[0].Condition.StringEquals.\"${host}:sub\"" \
-    --output text 2>/dev/null || true)
-  for sub in $existing; do
-    [[ $sub == system:serviceaccount:* && " $subs " != *" $sub "* ]] && subs+=" $sub"
+  if [[ -n $CUR_ROLE_ARN ]]; then
+    log "Amazon ECR: keeping the dedicated IAM role $CUR_ROLE_ARN (--ecr-role-arn changes it)"
+    return 0
+  fi
+  if (( YES || SKIP_CLOUD )); then
+    log "Amazon ECR: JellyCloud nodes use the existing IAM roles (pass --ecr-role-arn for a dedicated role)"
+    return 0
+  fi
+  echo
+  echo "JellyCloud nodes pull private images from Amazon ECR as the service account $JELLY_NS/$NODE_KSA."
+  echo "They use the cluster's existing IAM roles, or a dedicated IAM role that trusts"
+  echo "system:serviceaccount:$JELLY_NS:$NODE_KSA and allows ECR reads (AmazonEC2ContainerRegistryReadOnly)."
+  while :; do
+    ask_into ECR_ROLE_ARN "Dedicated IAM role ARN (empty: use the existing roles): "
+    [[ -n $ECR_ROLE_ARN ]] || { log "Amazon ECR: JellyCloud nodes use the existing IAM roles"; return 0; }
+    if [[ ! $ECR_ROLE_ARN =~ $ROLE_ARN_RE ]]; then
+      warn "Invalid IAM role ARN '$ECR_ROLE_ARN' (expected arn:aws:iam::<account>:role/<name>)"
+      continue
+    fi
+    check_ecr_role && break
+    warn "IAM role $ECR_ROLE_ARN not found. Enter an existing role, or leave it empty."
   done
-
-  json=""
-  for sub in $subs; do json+="${json:+,}\"$sub\""; done
-  f="$TMP_DIR/ecr-trust.json"
-  cat >"$f" <<EOF
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": { "Federated": "$provider" },
-      "Action": "sts:AssumeRoleWithWebIdentity",
-      "Condition": {
-        "StringEquals": {
-          "${host}:aud": "sts.amazonaws.com",
-          "${host}:sub": [$json]
-        }
-      }
-    }
-  ]
-}
-EOF
-  if (( DRY_RUN )); then
-    { printf '%s[dry-run]%s trust policy of IAM role %s:\n' "$C_Y" "$C_0" "$role_name"; sed 's/^/    /' "$f"; } >&2
-  fi
-  if aws iam get-role --role-name "$role_name" >/dev/null 2>&1; then
-    run aws iam update-assume-role-policy --role-name "$role_name" --policy-document "file://$f" \
-      || die "Could not update the trust policy of IAM role $role_name"
-  else
-    run aws iam create-role --role-name "$role_name" \
-      --description "JellyCloud: ECR image pulls for EKS cluster $CLUSTER_NAME" \
-      --assume-role-policy-document "file://$f" \
-      --tags Key=ManagedBy,Value=JellyCloud >/dev/null \
-      || die "Could not create IAM role $role_name (needs iam:CreateRole)"
-  fi
-  run aws iam attach-role-policy --role-name "$role_name" \
-    --policy-arn "arn:${partition}:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly" \
-    || die "Could not attach AmazonEC2ContainerRegistryReadOnly to $role_name"
-  ECR_ROLE_ARN="arn:${partition}:iam::${account}:role/${role_name}"
-  done_step "IAM role for ECR access: $ECR_ROLE_ARN"
+  ECR_SET=1
 }
 
-attach_pull_secret() {
-  local ns=$1 sa=$2 cur patch
-  if ! k -n "$ns" get serviceaccount "$sa" >/dev/null 2>&1; then
-    warn "Service account $ns/$sa not found, attach the '$ECR_PULL_SECRET' pull secret to your workloads yourself"
+# Read-only checks of the role (aws iam get-role). Returns 1 only when the role does not exist.
+# Skipped without the aws CLI, with --skip-cloud-setup, or when the AWS login is for another account.
+# The trust policy must allow system:serviceaccount:jelly:jelly-node through this cluster's OIDC provider.
+check_ecr_role() {
+  local account=${ECR_ROLE_ARN#*:iam::} name=${ECR_ROLE_ARN##*/} me out issuer
+  account=${account%%:*}
+  if (( SKIP_CLOUD )); then log "Amazon ECR: the role is not checked (--skip-cloud-setup)"; return 0; fi
+  if ! have aws; then warn "aws CLI not found: the role $ECR_ROLE_ARN is not checked"; return 0; fi
+  me=$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true)
+  if [[ $me != "$account" ]]; then
+    warn "The role $ECR_ROLE_ARN is not checked: your AWS login is ${me:+for account $me, }not for account $account"
     return 0
   fi
-  cur=$(k -n "$ns" get serviceaccount "$sa" -o jsonpath='{.imagePullSecrets[*].name}')
-  if [[ " $cur " == *" $ECR_PULL_SECRET "* ]]; then
-    ok "Pull secret already attached to $ns/$sa"
+  if ! out=$(aws iam get-role --role-name "$name" --query Role.AssumeRolePolicyDocument --output json 2>&1); then
+    [[ $out == *NoSuchEntity* ]] && return 1
+    warn "Could not check the role $ECR_ROLE_ARN: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 1)"
     return 0
   fi
-  if [[ -z $cur ]]; then
-    patch="[{\"op\":\"add\",\"path\":\"/imagePullSecrets\",\"value\":[{\"name\":\"$ECR_PULL_SECRET\"}]}]"
-  else
-    patch="[{\"op\":\"add\",\"path\":\"/imagePullSecrets/-\",\"value\":{\"name\":\"$ECR_PULL_SECRET\"}}]"
-  fi
-  run k -n "$ns" patch serviceaccount "$sa" --type json -p "$patch" >/dev/null
-}
-
-setup_eks_ecr() {
-  if [[ -z $ECR_MODE && -z $ECR_NAMESPACES && -z $ECR_ROLE_ARN ]]; then
-    (( YES )) && { log "Amazon ECR setup skipped (use --ecr-mode jelly-node to enable it)"; return 0; }
-    confirm "Do your workloads pull images from a private Amazon ECR registry?" || return 0
-    echo "How should JellyCloud nodes get ECR credentials?"
-    echo "  1) Through the jelly-node service account, for all namespaces (recommended)"
-    echo "  2) A CronJob in each namespace that refreshes an image pull secret"
-    case $(trim "$(ask "Number [1]: ")") in
-      ""|1) ECR_MODE=jelly-node ;;
-      2) ECR_MODE=cronjob ;;
-      *) die "Invalid choice" ;;
-    esac
-  fi
-  if [[ -z $ECR_MODE ]]; then
-    if [[ -n $ECR_NAMESPACES ]]; then ECR_MODE=cronjob; else ECR_MODE=jelly-node; fi
-  fi
-  step "EKS: Amazon ECR access for JellyCloud nodes ($ECR_MODE)"
-  case $ECR_MODE in
-    jelly-node) setup_ecr_jelly_node ;;
-    cronjob) setup_ecr_cronjob ;;
+  case $out in
+    *"system:serviceaccount:$JELLY_NS:$NODE_KSA"*|*"system:serviceaccount:$JELLY_NS:*"*|*"system:serviceaccount:*"*) ;;
+    *) warn "The trust policy of $name does not allow system:serviceaccount:$JELLY_NS:$NODE_KSA:
+    JellyCloud nodes cannot use the role until it does. See $DOCS/supported-platforms" ;;
   esac
-}
-
-# Recommended: the jelly-node service account assumes an IAM role (IRSA) and fetches
-# ECR credentials itself, for every namespace. The role is registered in the ClusterConfig.
-setup_ecr_jelly_node() {
-  local sub="system:serviceaccount:$JELLY_NS:$NODE_KSA"
-  if [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} || -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]]; then
-    die "AWS_ECR_ACCESS_KEY_ID / AWS_ECR_SECRET_ACCESS_KEY work only with --ecr-mode cronjob.
-    The jelly-node mode uses an IAM role: unset them, or pass --ecr-mode cronjob --ecr-namespaces ..."
-  fi
-  if [[ -z $ECR_ROLE_ARN ]]; then
-    require_value CLUSTER_NAME --cluster-name "EKS cluster name"
-    require_value CLUSTER_LOCATION --cluster-location "EKS cluster region"
-    ensure_ecr_irsa_role " $sub"
-  else
-    log "Using the existing IAM role $ECR_ROLE_ARN. It must trust $sub
-    through the cluster's IAM OIDC provider and allow ECR reads (AmazonEC2ContainerRegistryReadOnly)."
-  fi
-  run k patch "$CC_KIND" "$CC_NAME" --type merge \
-    -p "{\"spec\":{\"credentials\":{\"aws\":{\"roleARN\":\"$ECR_ROLE_ARN\"}}}}" >/dev/null \
-    || die "Could not register the IAM role in the ClusterConfig"
-  done_step "ECR pulls through $JELLY_NS/$NODE_KSA for all namespaces (role $ECR_ROLE_ARN)"
-}
-
-# Alternative: a CronJob per namespace refreshes an image pull secret
-setup_ecr_cronjob() {
-  if [[ -z $ECR_NAMESPACES ]]; then
-    (( YES )) && die "--ecr-mode cronjob needs --ecr-namespaces"
-    ECR_NAMESPACES=$(ask "Workload namespaces that pull from ECR (comma-separated): ")
-    [[ -n $(trim "$ECR_NAMESPACES") ]] || { log "No namespaces given, Amazon ECR setup skipped"; return 0; }
-  fi
-  ECR_NAMESPACES=$(join_list "$ECR_NAMESPACES")
-  check_namespaces_exist "--ecr-namespaces" "$ECR_NAMESPACES"
-  ECR_REGION=${ECR_REGION:-$CLUSTER_LOCATION}
-  require_value ECR_REGION --ecr-region "ECR region"
-
-  local mode=irsa ns subs="" f
-  if [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} || -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]]; then
-    [[ -n ${AWS_ECR_ACCESS_KEY_ID:-} && -n ${AWS_ECR_SECRET_ACCESS_KEY:-} ]] \
-      || die "Set both AWS_ECR_ACCESS_KEY_ID and AWS_ECR_SECRET_ACCESS_KEY"
-    [[ -z $ECR_ROLE_ARN ]] || die "Use either --ecr-role-arn or an access key, not both"
-    mode=keys
-    log "Using a static access key (refresher secret '$ECR_CREDS_SECRET')"
-  elif [[ -z $ECR_ROLE_ARN ]]; then
-    require_value CLUSTER_NAME --cluster-name "EKS cluster name"
-    require_value CLUSTER_LOCATION --cluster-location "EKS cluster region"
-    while IFS= read -r ns; do subs+=" system:serviceaccount:$ns:$ECR_REFRESHER_SA"; done < <(split_list "$ECR_NAMESPACES")
-    ensure_ecr_irsa_role "$subs"
-  fi
-
-  while IFS= read -r ns; do
-    if [[ $mode == keys ]]; then
-      f="$TMP_DIR/ecr-creds.env"
-      ( umask 077; printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nAWS_REGION=%s\n' \
-        "$AWS_ECR_ACCESS_KEY_ID" "$AWS_ECR_SECRET_ACCESS_KEY" "$ECR_REGION" >"$f" )
-      if (( DRY_RUN )); then
-        run kubectl -n "$ns" create secret generic "$ECR_CREDS_SECRET" --from-env-file=...
-      else
-        k -n "$ns" create secret generic "$ECR_CREDS_SECRET" --from-env-file="$f" --dry-run=client -o yaml \
-          | k label --local -f - "$MANAGED_BY_KEY=$MANAGED_BY_VAL" -o yaml \
-          | k apply -f - >/dev/null || die "Could not create secret $ns/$ECR_CREDS_SECRET"
-      fi
-      rm -f "$f"
-    fi
-    f="$TMP_DIR/ecr-$ns.yaml"
-    write_ecr_manifests "$ns" "$mode" "$ECR_REGION" "$ECR_ROLE_ARN" "$f"
-    apply_file "$f" >/dev/null || die "Could not apply the ECR refresher in namespace $ns"
-
-    # Create the first token now instead of waiting for the schedule
-    local job
-    job="ecr-token-init-$(date +%s)"
-    run k -n "$ns" create job --from="cronjob/$ECR_CRONJOB" "$job" >/dev/null || die "Could not start $ns/$job"
-    if (( ! DRY_RUN )); then
-      if k -n "$ns" wait --for=condition=complete "job/$job" --timeout=180s >/dev/null 2>&1; then
-        ok "Pull secret $ns/$ECR_PULL_SECRET created"
-      else
-        warn "The first token refresh in $ns has not completed yet. Check it with:
-    kubectl -n $ns logs job/$job --all-containers"
-      fi
-    fi
-    attach_pull_secret "$ns" "$ECR_SERVICE_ACCOUNT"
-    done_step "ECR pull secret refreshed every 6h in namespace '$ns' (service account '$ECR_SERVICE_ACCOUNT')"
-  done < <(split_list "$ECR_NAMESPACES")
-}
-
-# ---------- GKE: Artifact Registry ----------
-setup_gke_gar() {
-  if [[ -z $GAR_SA ]]; then
-    (( YES )) && { log "Artifact Registry setup skipped (use --gar-service-account to enable it)"; return 0; }
-    confirm "Do your workloads pull images from Google Artifact Registry?" || return 0
-    GAR_SA=$(trim "$(ask "GCP service account for image pulls [${GAR_DEFAULT_SA}]: ")")
-    GAR_SA=${GAR_SA:-$GAR_DEFAULT_SA}
-  fi
-  step "GKE: Artifact Registry access for JellyCloud nodes"
-  have gcloud || die "gcloud is needed for the Artifact Registry setup: https://cloud.google.com/sdk/docs/install"
-  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
-  require_value GCP_PROJECT --project "GCP project ID of the cluster"
-
-  local email sa_project pool=""
-  if [[ $GAR_SA == *@* ]]; then email=$GAR_SA; else email="${GAR_SA}@${GCP_PROJECT}.iam.gserviceaccount.com"; fi
-  sa_project=${email#*@}; sa_project=${sa_project%%.*}
-  GAR_PROJECT=${GAR_PROJECT:-$GCP_PROJECT}
-
   if [[ -n $CLUSTER_NAME && -n $CLUSTER_LOCATION ]]; then
-    pool=$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" \
-      --project "$GCP_PROJECT" --format='value(workloadIdentityConfig.workloadPool)' 2>/dev/null || true)
-    if [[ -z $pool ]]; then
-      warn "Workload Identity does not appear to be enabled on cluster $CLUSTER_NAME. Enable it with:
-    gcloud container clusters update $CLUSTER_NAME --location $CLUSTER_LOCATION --project $GCP_PROJECT --workload-pool=$GCP_PROJECT.svc.id.goog"
-      confirm "Continue anyway?" || fail "$E_ABORT" "Aborted"
+    issuer=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$CLUSTER_LOCATION" \
+      --query cluster.identity.oidc.issuer --output text 2>/dev/null || true)
+    issuer=${issuer#https://}
+    if [[ $issuer == oidc.* && $out != *"$issuer"* ]]; then
+      warn "The trust policy of $name does not trust this cluster's OIDC provider ($issuer)"
     fi
   fi
-  pool=${pool:-$GCP_PROJECT.svc.id.goog}
-
-  if gcloud iam service-accounts describe "$email" --project "$sa_project" >/dev/null 2>&1; then
-    ok "Service account exists: $email"
-  else
-    [[ $sa_project == "$GCP_PROJECT" ]] || die "Service account $email not found"
-    run gcloud iam service-accounts create "${email%%@*}" --project "$GCP_PROJECT" \
-      --display-name "JellyCloud image pulls" --description "Managed by JellyCloud" >/dev/null \
-      || die "Could not create service account $email"
-    done_step "Service account created: $email"
-  fi
-
-  if run gcloud projects add-iam-policy-binding "$GAR_PROJECT" --member "serviceAccount:$email" \
-      --role roles/artifactregistry.reader --condition=None --quiet >/dev/null; then
-    ok "roles/artifactregistry.reader granted on project $GAR_PROJECT"
-  else
-    warn "Could not grant roles/artifactregistry.reader on $GAR_PROJECT. Make sure $email can read your registries."
-  fi
-
-  run gcloud iam service-accounts add-iam-policy-binding "$email" --project "$sa_project" \
-    --role roles/iam.workloadIdentityUser \
-    --member "serviceAccount:${pool}[${JELLY_NS}/${NODE_KSA}]" --condition=None --quiet >/dev/null \
-    || die "Could not bind $email to the Kubernetes service account $JELLY_NS/$NODE_KSA"
-
-  run k patch "$CC_KIND" "$CC_NAME" --type merge \
-    -p "{\"spec\":{\"credentials\":{\"gcp\":{\"serviceAccount\":\"$email\"}}}}" >/dev/null \
-    || die "Could not register the service account in the ClusterConfig"
-  done_step "Artifact Registry pulls via Workload Identity: $email"
+  ok "Amazon ECR: role $name found"
+  return 0
 }
 
 # ---------- AKS: managed identities ----------
-setup_aks_identity() {
-  if [[ -z $AKS_CLIENT_ID ]]; then
-    (( YES )) && { log "Managed identity setup skipped (use --aks-client-id to enable it)"; return 0; }
-    echo "If your AKS cluster uses several managed identities, JellyCloud needs to know"
-    echo "which one to use. Single-identity clusters need nothing."
-    confirm "Does your cluster use several managed identities?" || return 0
-    AKS_CLIENT_ID=$(trim "$(ask "Client ID of the managed identity (Azure Portal > Managed Identities > Overview): ")")
-    AKS_NAMESPACES=$(ask "Namespaces that should use it, comma-separated (empty: the whole cluster): ")
-  fi
-  step "AKS: managed identity for JellyCloud workloads"
-  [[ $AKS_CLIENT_ID =~ $GUID_RE ]] || die "Invalid client ID '$AKS_CLIENT_ID' (expected a GUID)"
-  AKS_NAMESPACES=$(join_list "$AKS_NAMESPACES")
-
-  # Whole cluster: the ClusterConfig default
-  if [[ -z $AKS_NAMESPACES ]]; then
-    run k patch "$CC_KIND" "$CC_NAME" --type merge \
-      -p "{\"spec\":{\"credentials\":{\"azure\":{\"clientID\":\"$AKS_CLIENT_ID\"}}}}" >/dev/null \
-      || die "Could not register the managed identity in the ClusterConfig"
-    done_step "All namespaces use managed identity $AKS_CLIENT_ID (ClusterConfig)"
+# The Operator sets spec.credentials.azure.clientID to the kubelet identity, from the node label
+# kubernetes.azure.com/kubelet-identity-client-id, when it creates the ClusterConfig. When no node has
+# that label, the installer asks for a client ID; with az logged in, it can list the managed identities
+# of the nodes' resource group to choose from. '' removes it.
+readonly AKS_KUBELET_LABEL='kubernetes\.azure\.com/kubelet-identity-client-id'
+resolve_aks() {
+  (( AKS_SET )) && return 0
+  if [[ -n $CUR_AKS_ID ]]; then
+    log "Azure: keeping the managed identity $CUR_AKS_ID (--aks-client-id changes it)"
     return 0
   fi
-
-  # Per namespace: a WorkloadConfig without a target in each namespace
-  check_namespaces_exist "--aks-namespaces" "$AKS_NAMESPACES"
-  local ns f old
-  while IFS= read -r ns; do
-    f="$TMP_DIR/wc-$ns.yaml"
-    cat >"$f" <<EOF
-apiVersion: $WC_API
-kind: WorkloadConfig
-metadata:
-  name: $AKS_WC_NAME
-  namespace: $ns
-  labels:
-    $MANAGED_BY_KEY: $MANAGED_BY_VAL
-spec:
-  credentials:
-    azure:
-      clientID: "$AKS_CLIENT_ID"
-EOF
-    apply_file "$f" >/dev/null || die "Could not create the WorkloadConfig in namespace $ns"
-
-    # The deprecated namespace label takes precedence over a namespace WorkloadConfig: remove it
-    old=$(k get namespace "$ns" -o jsonpath="{.metadata.labels['${AKS_CLIENT_ID_LABEL//./\\.}']}" 2>/dev/null || true)
-    if [[ -n $old ]]; then
-      warn "Namespace '$ns' has the deprecated label $AKS_CLIENT_ID_LABEL=$old, removing it"
-      run k label namespace "$ns" "${AKS_CLIENT_ID_LABEL}-" >/dev/null || die "Could not remove the label from namespace $ns"
+  local kubelet
+  kubelet=$(k get nodes -o jsonpath="{.items[*].metadata.labels.$AKS_KUBELET_LABEL}" 2>/dev/null | awk '{print $1}' || true)
+  if [[ -n $kubelet ]]; then
+    log "Azure: JellyCloud nodes use the kubelet identity $kubelet (from the node labels)"
+    return 0
+  fi
+  if (( YES || SKIP_CLOUD )); then
+    warn "Azure: no node has a kubelet identity label. Pass --aks-client-id to set the managed identity of the JellyCloud nodes."
+    return 0
+  fi
+  echo
+  echo "No node has a kubelet identity label (kubernetes.azure.com/kubelet-identity-client-id)."
+  echo "Enter the client ID of the managed identity the JellyCloud nodes should use. It is in the Azure"
+  echo "Portal under Managed Identities > (identity) > Overview (not the Object ID)."
+  aks_list_identities
+  while :; do
+    ask_into AKS_CLIENT_ID "Managed identity client ID${AKS_IDS:+ or number} (empty: skip): "
+    [[ -n $AKS_CLIENT_ID ]] || { log "Azure: no managed identity set"; return 0; }
+    if [[ -n $AKS_IDS && $AKS_CLIENT_ID =~ ^[0-9]+$ ]]; then
+      AKS_CLIENT_ID=$(printf '%s\n' "$AKS_IDS" | sed -n "${AKS_CLIENT_ID}p" | cut -f2)
     fi
-    done_step "Namespace '$ns' uses managed identity $AKS_CLIENT_ID (WorkloadConfig $AKS_WC_NAME)"
-  done < <(split_list "$AKS_NAMESPACES")
+    [[ $AKS_CLIENT_ID =~ $GUID_RE ]] && break
+    warn "Not a client ID (a GUID)${AKS_IDS:+ or a number from the list}"
+  done
+  AKS_SET=1
+}
+
+# With az logged in, offer the managed identities of the nodes' resource group (MC_..., from the
+# nodes' providerID azure:///subscriptions/<id>/resourceGroups/<group>/...). AKS_IDS: "name<TAB>clientId" lines.
+AKS_IDS=""
+aks_list_identities() {
+  local pid sub group list i=0 name id
+  have az || return 0
+  pid=$(k get nodes -o jsonpath='{.items[0].spec.providerID}' 2>/dev/null || true)
+  [[ $pid =~ /subscriptions/([^/]+)/[Rr]esource[Gg]roups/([^/]+)/ ]] || return 0
+  sub=${BASH_REMATCH[1]} group=${BASH_REMATCH[2]}
+  az account show --subscription "$sub" >/dev/null 2>&1 || return 0
+  confirm "List the managed identities of resource group $group to choose from?" || return 0
+  list=$(az identity list --subscription "$sub" --resource-group "$group" \
+    --query '[].[name, clientId]' --output tsv 2>/dev/null || true)
+  if [[ -z $list ]]; then warn "No managed identities found in resource group $group"; return 0; fi
+  AKS_IDS=$list
+  while IFS=$'\t' read -r name id; do
+    i=$((i + 1))
+    printf '  %d) %s  %s\n' "$i" "$id" "$name"
+  done <<<"$list"
+}
+
+# ---------- GKE: Artifact Registry ----------
+# The user creates the GCP service account and grants it roles/artifactregistry.reader; the installer
+# only checks that. Its binding to jelly/jelly-node (Workload Identity) is checked too, and made when it
+# is missing and the user agrees. Then the service account is set in the ClusterConfig. Without a service
+# account nothing is set up: JellyCloud nodes do not pull from Artifact Registry.
+# GAR_OLD is the one the cluster uses now, whose binding may need removing.
+GAR_OLD=""
+resolve_gke() {
+  GAR_OLD=$CUR_GAR_SA
+  if (( GAR_SET )); then
+    :
+  elif [[ -n $CUR_GAR_SA ]]; then
+    log "Artifact Registry: keeping the service account $CUR_GAR_SA (--gar-service-account changes it)"
+    return 0
+  elif (( YES || SKIP_CLOUD )); then
+    log "Artifact Registry: not set up (pass --gar-service-account to pull images from it)"
+    return 0
+  else
+    echo
+    echo "JellyCloud nodes pull from Artifact Registry as the service account $JELLY_NS/$NODE_KSA, through a GCP"
+    echo "service account (Workload Identity). Create one and grant it read access first:"
+    echo "  gcloud projects add-iam-policy-binding ${GAR_PROJECT:-$GCP_PROJECT} \\"
+    echo "    --member=\"serviceAccount:<gcp-service-account-email>\" --role=\"roles/artifactregistry.reader\""
+    ask_into GAR_SA "GCP service account, name or email (empty: no Artifact Registry pulls): "
+    if [[ -z $GAR_SA ]]; then log "Artifact Registry: not set up"; return 0; fi
+    check_value "service account" "$GAR_SA" "$GCP_SA_RE" "a service account name or email"
+    GAR_SET=1 GAR_SRC=answer
+  fi
+  if [[ -n $GAR_SA && $GAR_SA != *@* ]]; then GAR_SA="${GAR_SA}@${GCP_PROJECT}.iam.gserviceaccount.com"; fi
+  return 0
+}
+
+# The commands the user runs, or the installer runs for them (the binding), for the messages
+gar_reader_cmd() {
+  printf 'gcloud projects add-iam-policy-binding %s \\\n      --member="serviceAccount:%s" --role="roles/artifactregistry.reader"' \
+    "$GAR_PROJECT" "$GAR_SA"
+}
+gar_bind_cmd() {
+  printf 'gcloud iam service-accounts add-iam-policy-binding %s --project=%s \\\n      --role=roles/iam.workloadIdentityUser --member="%s"' \
+    "$GAR_SA" "$GAR_SA_PROJECT" "$GAR_MEMBER"
+}
+
+# The IAM policy of a project or a service account as "role,member" lines
+iam_bindings() {
+  gcloud "$@" --flatten='bindings[].members' --format='csv[no-heading](bindings.role,bindings.members)' 2>&1
+}
+
+# Read-only checks before the summary, so that nothing is installed when the setup cannot be right:
+#   1. the service account exists                       (missing: stop)
+#   2. it has roles/artifactregistry.reader on the project (missing: stop, with the command to run)
+#   3. it is bound to jelly/jelly-node                   (missing: ask to bind it after the confirmation)
+# Without a working gcloud (not installed, not logged in, no access) the checks are skipped with a message.
+GAR_POOL="" GAR_MEMBER="" GAR_SA_PROJECT="" GAR_BIND=0 GAR_CHECKED=0
+check_gke_gar() {
+  [[ -n $GAR_SRC ]] || return 0
+  [[ -n $GAR_SA || ( -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ) ]] || return 0
+  GAR_PROJECT=${GAR_PROJECT:-$GCP_PROJECT}
+  GAR_SA_PROJECT=${GAR_SA#*@}; GAR_SA_PROJECT=${GAR_SA_PROJECT%%.*}
+  GAR_POOL=$GCP_PROJECT.svc.id.goog
+  GAR_MEMBER="serviceAccount:${GAR_POOL}[${JELLY_NS}/${NODE_KSA}]"
+  local out
+  if (( SKIP_CLOUD )); then
+    log "Artifact Registry: ${GAR_SA:-$GAR_OLD} is not checked (--skip-cloud-setup)"
+    return 0
+  fi
+  if ! have gcloud || ! gcloud auth print-access-token >/dev/null 2>&1; then
+    gar_not_checked "gcloud is not installed or not logged in"
+    return 0
+  fi
+  export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+  out=$(gcloud container clusters describe "$CLUSTER_NAME" --location "$CLUSTER_LOCATION" \
+    --project "$GCP_PROJECT" --format='value(workloadIdentityConfig.workloadPool)' 2>/dev/null || true)
+  if [[ -n $out ]]; then
+    GAR_POOL=$out GAR_MEMBER="serviceAccount:${out}[${JELLY_NS}/${NODE_KSA}]"
+  elif [[ -n $GAR_SA ]]; then
+    warn "Workload Identity does not appear to be enabled on cluster $CLUSTER_NAME. Enable it with:
+    gcloud container clusters update $CLUSTER_NAME --location $CLUSTER_LOCATION --project $GCP_PROJECT --workload-pool=$GCP_PROJECT.svc.id.goog"
+    confirm "Continue anyway?" || fail "$E_ABORT" "Aborted"
+  fi
+  GAR_CHECKED=1
+  [[ -n $GAR_SA ]] || return 0
+
+  # 1. exists
+  if ! out=$(gcloud iam service-accounts describe "$GAR_SA" --project "$GAR_SA_PROJECT" --format='value(email)' 2>&1); then
+    [[ $out == *NOT_FOUND* ]] && fail "$E_INPUT" "Service account $GAR_SA not found. Create it first, or pass another one."
+    gar_not_checked "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 1)"
+    return 0
+  fi
+  # 2. roles/artifactregistry.reader on the project
+  if ! out=$(iam_bindings projects get-iam-policy "$GAR_PROJECT"); then
+    gar_not_checked "$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -n 1)"
+    return 0
+  fi
+  if ! printf '%s\n' "$out" | grep -qFx "roles/artifactregistry.reader,serviceAccount:$GAR_SA"; then
+    fail "$E_INPUT" "$GAR_SA does not have roles/artifactregistry.reader on project $GAR_PROJECT. Grant it:
+      $(gar_reader_cmd)
+    Registries in another project: pass --gar-project <project>."
+  fi
+  ok "Artifact Registry: $GAR_SA has roles/artifactregistry.reader on project $GAR_PROJECT"
+  # 3. bound to jelly/jelly-node
+  out=$(iam_bindings iam service-accounts get-iam-policy "$GAR_SA" --project "$GAR_SA_PROJECT" || true)
+  if printf '%s\n' "$out" | grep -qFx "roles/iam.workloadIdentityUser,$GAR_MEMBER"; then
+    ok "Artifact Registry: $GAR_SA is bound to $JELLY_NS/$NODE_KSA"
+    return 0
+  fi
+  echo
+  echo "$GAR_SA is not bound to $JELLY_NS/$NODE_KSA yet. The installer can run:"
+  echo "    $(gar_bind_cmd)"
+  if confirm "Run it (after the summary)?"; then
+    GAR_BIND=1
+  else
+    warn "JellyCloud nodes cannot pull from Artifact Registry until $GAR_SA is bound to $JELLY_NS/$NODE_KSA. Run:
+      $(gar_bind_cmd)"
+  fi
+}
+
+gar_not_checked() {
+  warn "The service account ${GAR_SA:-$GAR_OLD} cannot be checked ($1).
+    Make sure it has roles/artifactregistry.reader and is bound to $JELLY_NS/$NODE_KSA:
+      $(gar_reader_cmd)
+      $(gar_bind_cmd)"
+}
+
+# After the confirmation, before helm: the binding the user agreed to, and the removal of the previous
+# service account's binding (it keeps its roles: it may serve others).
+setup_gke_gar() {
+  (( GAR_CHECKED )) || return 0
+  [[ -n $GAR_OLD && $GAR_OLD != "$GAR_SA" ]] && remove_old_gar_binding "$GAR_MEMBER"
+  (( GAR_BIND )) || return 0
+  step "GKE: Artifact Registry access for JellyCloud nodes"
+  run gcloud iam service-accounts add-iam-policy-binding "$GAR_SA" --project "$GAR_SA_PROJECT" \
+    --role roles/iam.workloadIdentityUser --member "$GAR_MEMBER" --condition=None --quiet >/dev/null \
+    || die "Could not bind $GAR_SA to the Kubernetes service account $JELLY_NS/$NODE_KSA"
+  done_step "Artifact Registry pulls via Workload Identity: $GAR_SA bound to $JELLY_NS/$NODE_KSA"
+}
+
+# The previous service account keeps its roles (it may serve others): only its binding to jelly/jelly-node goes
+remove_old_gar_binding() {
+  local member=$1 project=${GAR_OLD#*@}
+  project=${project%%.*}
+  local -a cmd=(gcloud iam service-accounts remove-iam-policy-binding "$GAR_OLD" --project "$project"
+    --role roles/iam.workloadIdentityUser --member "$member" --condition=None --quiet)
+  if (( YES )); then
+    warn "The previous service account $GAR_OLD keeps its binding to $JELLY_NS/$NODE_KSA. Remove it with:
+    ${cmd[*]}"
+    return 0
+  fi
+  if confirm "JellyCloud no longer uses $GAR_OLD. Remove its binding to $JELLY_NS/$NODE_KSA?"; then
+    if run "${cmd[@]}" >/dev/null; then
+      done_step "Binding of $GAR_OLD to $JELLY_NS/$NODE_KSA removed"
+    else
+      warn "Could not remove the binding. Remove it with:  ${cmd[*]}"
+    fi
+  else
+    log "Keeping the binding of $GAR_OLD to $JELLY_NS/$NODE_KSA"
+  fi
 }
 
 # ---------- uninstall ----------
@@ -1310,24 +1481,11 @@ uninstall() {
   if [[ -n $EXISTING_NS ]]; then run h uninstall "$RBAC_RELEASE" -n "$EXISTING_NS" --wait; fi
   find_existing_release "$RELEASE"
   run h uninstall "$RELEASE" -n "$EXISTING_NS" --wait --timeout "${TIMEOUT}s" || die "helm uninstall failed"
+  # A release installed into the jelly namespace does not own it (helm --create-namespace)
+  if [[ $EXISTING_NS == "$JELLY_NS" ]] && k get namespace "$JELLY_NS" >/dev/null 2>&1; then
+    run k delete namespace "$JELLY_NS" --wait=false >/dev/null || warn "Could not delete the namespace $JELLY_NS"
+  fi
   ok "Cluster disconnected from JellyCloud"
-
-  local left
-  left=$(k get serviceaccounts,roles,rolebindings,cronjobs,secrets -A -l "$MANAGED_BY_KEY=$MANAGED_BY_VAL" \
-    -o custom-columns=NAMESPACE:.metadata.namespace,KIND:.kind,NAME:.metadata.name --no-headers 2>/dev/null || true)
-  if [[ -n $left ]]; then
-    log "Resources created by this installer for registry access are kept (your workloads may still use them):"
-    printf '%s\n' "$left" | sed 's/^/    /'
-    log "Remove them with:  kubectl delete serviceaccounts,roles,rolebindings,cronjobs,secrets -A -l $MANAGED_BY_KEY=$MANAGED_BY_VAL"
-  fi
-  # WorkloadConfigs exist only while the JellyCloud CRDs are installed
-  left=$(k get "$WC_KIND" -A -l "$MANAGED_BY_KEY=$MANAGED_BY_VAL" \
-    -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name --no-headers 2>/dev/null || true)
-  if [[ -n $left ]]; then
-    log "WorkloadConfigs created by this installer are kept:"
-    printf '%s\n' "$left" | sed 's/^/    /'
-    log "Remove them with:  kubectl delete $WC_KIND -A -l $MANAGED_BY_KEY=$MANAGED_BY_VAL"
-  fi
 }
 
 # ---------- main ----------
@@ -1336,41 +1494,34 @@ parse_args() {
     case "$1" in
       --api-key) need_arg "$@"; API_KEY=$2; shift 2 ;;
       --version) need_arg "$@"; VERSION=$2; shift 2 ;;
+      -f|--values) need_arg "$@"; VALUES_FILE=$2; shift 2 ;;
+      --toleration) need_value "$@"; TOL_SPECS+=("$2"); TOL_SET=1; shift 2 ;;
       --env) need_arg "$@"; ENV_NAME=$2; shift 2 ;;
       --minidev) need_arg "$@"; MINIDEV=$2; shift 2 ;;
       --context) need_arg "$@"; CONTEXT=$2; shift 2 ;;
       --platform) need_arg "$@"; PLATFORM=$(lc "$2"); PLATFORM_SOURCE="--platform"; shift 2 ;;
-      --cluster-name) need_arg "$@"; CLUSTER_NAME=$2; shift 2 ;;
+      --cluster-name) need_arg "$@"; CLUSTER_NAME=$2; CLUSTER_NAME_OPT=1; shift 2 ;;
       --cluster-location) need_arg "$@"; CLUSTER_LOCATION=$2; shift 2 ;;
       --project) need_arg "$@"; GCP_PROJECT=$2; shift 2 ;;
       --namespaces) need_arg "$@"; NAMESPACES=$2; shift 2 ;;
       --seamless) SEAMLESS=1; shift ;;
       --rbac-version) need_arg "$@"; RBAC_VERSION=$2; shift 2 ;;
       --scheduling-mode) need_arg "$@"; SCHED_MODE=$2; shift 2 ;;
-      --ecr-mode) need_arg "$@"; ECR_MODE=$(lc "$2"); ECR_OPTS+=" $1"; shift 2 ;;
-      --ecr-namespaces) need_arg "$@"; ECR_NAMESPACES=$2; ECR_OPTS+=" $1"; shift 2 ;;
-      --ecr-service-account) need_arg "$@"; ECR_SERVICE_ACCOUNT=$2; ECR_OPTS+=" $1"; shift 2 ;;
-      --ecr-region) need_arg "$@"; ECR_REGION=$2; ECR_OPTS+=" $1"; shift 2 ;;
-      --ecr-role-arn) need_arg "$@"; ECR_ROLE_ARN=$2; ECR_OPTS+=" $1"; shift 2 ;;
-      --gar-service-account) need_arg "$@"; GAR_SA=$2; GAR_OPTS+=" $1"; shift 2 ;;
+      --ecr-role-arn) need_value "$@"; ECR_ROLE_ARN=$2; ECR_SET=1; ECR_OPTS+=" $1"; shift 2 ;;
+      --gar-service-account) need_value "$@"; GAR_SA=$2; GAR_SET=1; GAR_SRC=option; GAR_OPTS+=" $1"; shift 2 ;;
       --gar-project) need_arg "$@"; GAR_PROJECT=$2; GAR_OPTS+=" $1"; shift 2 ;;
-      --aks-client-id) need_arg "$@"; AKS_CLIENT_ID=$2; AKS_OPTS+=" $1"; shift 2 ;;
-      --aks-namespaces) need_arg "$@"; AKS_NAMESPACES=$2; AKS_OPTS+=" $1"; shift 2 ;;
+      --aks-client-id) need_value "$@"; AKS_CLIENT_ID=$2; AKS_SET=1; AKS_OPTS+=" $1"; shift 2 ;;
       --skip-cloud-setup) SKIP_CLOUD=1; shift ;;
       --timeout) need_arg "$@"; TIMEOUT=$2; shift 2 ;;
       --uninstall) ACTION=uninstall; shift ;;
       -y|--yes) YES=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
-      --force) FORCE=1; shift ;;
+      -v|--verbose) VERBOSE=1; shift ;;
+      --ignore-checks) IGNORE_CHECKS=1; shift ;;
       -h|--help) usage; exit 0 ;;
-      --helm-command) die "--helm-command was removed. Pass the values instead:
-    JELLY_API_KEY=<key> $0 --version <version> [--env <env>]" ;;
       *) usage >&2; die "Unknown argument: $1" ;;
     esac
   done
-  if [[ -n ${JELLY_HELM_COMMAND:-} ]]; then
-    die "JELLY_HELM_COMMAND is no longer supported. Set JELLY_API_KEY and pass --version (see --help)."
-  fi
   return 0
 }
 
@@ -1390,89 +1541,94 @@ main() {
 
   if [[ $ACTION == uninstall ]]; then EXIT_CODE=$E_INSTALL; uninstall; exit 0; fi
 
-  # Platform, and the options that depend on it
+  EXIT_CODE=$E_PREREQ
+  check_chart
+
+  # 1. Platform, the options that depend on it, and the settings still missing
   EXIT_CODE=$E_INPUT
-  detect_node_cloud
   [[ -n $PLATFORM ]] || detect_platform
-  check_platform_matches
   detect_cluster_identity
+  require_gke_identity
   check_value "cluster name" "$CLUSTER_NAME" "$NAME_RE" "pass a valid --cluster-name"
   check_unsupported_modes
   validate_platform_options
 
-  # Existing installation: reuse its namespace, environment and selective mode
+  # Existing installation: reuse its namespace, environment and selective mode.
+  # A new install goes to the namespace of the context (default: default).
   find_existing_release "$RELEASE"
-  keep_release_values
+  wait_release_settled
   if [[ -n $EXISTING_NS ]]; then
     HELM_NS=$EXISTING_NS
-    if [[ -z $NAMESPACES && $SEAMLESS == 0 ]] && h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null \
-        | tr -d '\n ' | grep -q '"namespaced":true'; then
-      NAMESPACES=$(h get values "$RBAC_RELEASE" -n "$JELLY_NS" -o json 2>/dev/null \
-        | tr -d '\n ' | sed -n 's/.*"namespaces":\[\([^]]*\)\].*/\1/p' | tr -d '"' || true)
-      [[ -n $NAMESPACES ]] || die "The cluster runs in selective mode. Pass the namespaces with --namespaces (or --seamless)."
-      log "The cluster runs in selective mode, keeping access to: $NAMESPACES"
-    fi
-  fi
-  if [[ -z $HELM_NS ]]; then
+  else
     HELM_NS=$(kubectl config view --context "$CONTEXT" --minify -o jsonpath='{..namespace}' 2>/dev/null || true)
     HELM_NS=${HELM_NS:-default}
   fi
+  values_chart_init
+  read_values_file
+  keep_release_values
+  if [[ -z $NAMESPACES && $SEAMLESS == 0 && -n $EXISTING_NS ]] \
+      && [[ $(rv_get "$TMP_DIR/file.txt" security.namespaced || true) != false ]] \
+      && h get values "$RELEASE" -n "$EXISTING_NS" -o json 2>/dev/null | tr -d '\n ' | grep -q '"namespaced":true'; then
+    NAMESPACES=$(h get values "$RBAC_RELEASE" -n "$JELLY_NS" -o json 2>/dev/null \
+      | tr -d '\n ' | sed -n 's/.*"namespaces":\[\([^]]*\)\].*/\1/p' | tr -d '"' || true)
+    [[ -n $NAMESPACES ]] || die "The cluster runs in selective mode. Pass the namespaces with --namespaces (or --seamless)."
+    log "The cluster runs in selective mode, keeping access to: $NAMESPACES"
+  fi
   [[ -z $NAMESPACES ]] || check_namespaces_exist "--namespaces" "$NAMESPACES"
+  read_cluster_config
+  resolve_settings
+  EXIT_CODE=$E_CLOUD
+  [[ $PLATFORM == gke ]] && check_gke_gar
 
+  # 2. Pre-flight checks, with the tolerations for the node taints
   EXIT_CODE=$E_PREREQ
   preflight_checks
+  EXIT_CODE=$E_INPUT
+  check_values_with_chart
 
+  local v c
   step "Summary"
   log "Context:       $CONTEXT"
   log "Platform:      $PLATFORM ($PLATFORM_SOURCE)${CLUSTER_NAME:+, cluster $CLUSTER_NAME}${CLUSTER_LOCATION:+, $CLUSTER_LOCATION}${GCP_PROJECT:+, project $GCP_PROJECT}"
   log "Kubernetes:    $K8S_VERSION"
   log "Release:       $RELEASE in namespace $HELM_NS ($CHART $VERSION)"
-  [[ -n $ENV_NAME ]] && log "Environment:   $ENV_NAME${ENV_SOURCE:+ ($ENV_SOURCE)}"
-  [[ -n $MINIDEV ]] && log "Mini dev:      $MINIDEV${MINIDEV_SOURCE:+ ($MINIDEV_SOURCE)}"
   if [[ -n $EXISTING_NS ]]; then
     log "Action:        upgrade (installed: $EXISTING_CHART)"
   else
     log "Action:        install"
   fi
   if [[ -n $NAMESPACES ]]; then log "Access mode:   selective ($NAMESPACES)"; else log "Access mode:   seamless (all namespaces)"; fi
-  [[ -n $SCHED_MODE ]] && log "Scheduling:    $SCHED_MODE"
-  (( DRY_RUN )) && warn "Dry run: nothing will be changed"
+  v=$(grep -c '^# T ' "$TMP_DIR/merged.txt" || true)
+  if (( WRITE_VALUES )); then log "Values file:   $VALUES_FILE (written: $v tolerations)"
+  elif [[ -f $VALUES_FILE ]]; then log "Values file:   $VALUES_FILE (as is: $v tolerations)"
+  else log "Values file:   none (no tolerations needed)"; fi
+  [[ $PLATFORM == gke && -n $GAR_OLD && $GAR_OLD != "$GAR_SA" && -n $GAR_SRC ]] && log "               (replaces $GAR_OLD)"
+  (( DRY_RUN )) && warn "Dry run: only the values file is written (when needed), the cluster and the cloud are not changed"
   confirm "Continue?" || fail "$E_ABORT" "Aborted"
 
+  write_values_file
+
+  # 3. Platform setup (GKE), before helm: a failure leaves no Operator half configured
+  EXIT_CODE=$E_CLOUD
+  [[ $PLATFORM == gke ]] && setup_gke_gar
+
+  # 4. helm --wait, then the ClusterConfig settings
   EXIT_CODE=$E_INSTALL
   install_supervisor
-  wait_operator_ready
-  configure_cluster_name
+  wait_cluster_config
   configure_selective_mode
-  configure_scheduling_mode
-
-  EXIT_CODE=$E_CLOUD
-  if (( SKIP_CLOUD )); then
-    log "Skipping the platform-specific setup (--skip-cloud-setup)"
-  else
-    case $PLATFORM in
-      eks) setup_eks_ecr ;;
-      gke) setup_gke_gar ;;
-      aks) setup_aks_identity ;;
-      other) log "No platform-specific setup needed" ;;
-    esac
-  fi
+  configure_cluster_config
 
   step "Done"
-  local s
-  for s in ${SUMMARY[@]+"${SUMMARY[@]}"}; do ok "$s"; done
-  if (( ! DRY_RUN )); then
-    echo
-    k get nodes 2>/dev/null || true
+  if (( DRY_RUN )); then
+    ok "Dry run complete: nothing was changed in the cluster or the cloud"
+    return 0
   fi
   cat <<EOF
+The cluster is connected to JellyCloud. Next, connect instances or Node Pools in the JellyCloud
+Console, then deploy your workloads as usual.
 
-JellyCloud virtual nodes appear in 'kubectl get nodes' once instances or Node Pools
-are connected in the Console. Deploy your workloads as usual.
-
-  Watch the Operator:   kubectl --context $CONTEXT -n $JELLY_NS get pods
-  Policies:             $DOCS/configuration/workload-policies
-  Disconnect:           rerun this installer with --uninstall
+  Docs: $DOCS/configuration/cluster-setup
 EOF
 }
 
